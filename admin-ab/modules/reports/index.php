@@ -53,7 +53,7 @@ case 'stock_in':
         $summary['total_qty_in']   = array_sum(array_column($reportData, 'jumlah'));
         break;
 
-        case 'stock_out':
+case 'stock_out':
         $reportTitle = 'Rekap Barang Keluar (Detail Pesanan vs Non-Pesanan)';
         $params = [$dateFrom, $dateTo];
         $extraWhere = '';
@@ -68,10 +68,13 @@ case 'stock_in':
         if ($driverName) { $extraWhere .= ' AND so.driver_name=?'; $params[] = $driverName; }
         if ($vehicleNumber) { $extraWhere .= ' AND so.vehicle_number=?'; $params[] = $vehicleNumber; }
 
-        $reportData = Database::fetchAll("
+                $reportData = Database::fetchAll("
             SELECT 
-                CONCAT(so.out_date::text, ' ', COALESCE(so.out_time, o.delivery_time, '00:00')) AS tgl_kirim,
-TO_CHAR(COALESCE(o.estimated_finish_time, so.estimated_finish_time), 'HH24:MI') AS eta_jam,
+                so.out_date AS tanggal,
+                COALESCE(so.out_time, o.delivery_time) AS jam_berangkat,
+                TO_CHAR(COALESCE(o.estimated_finish_time, so.estimated_finish_time), 'HH24:MI') AS eta_jam,
+                TO_CHAR(COALESCE(o.estimated_return_time, so.estimated_return_time), 'HH24:MI') AS etr_jam,
+                COALESCE(o.duration_pp, so.duration_pp) AS durasi_pp_menit,
                 COALESCE(o.created_at, so.created_at) AS waktu_pesan,
                 CASE 
                     WHEN so.order_id IS NOT NULL THEN CONCAT('SJ-', REPLACE(o.order_number, 'ORD-', ''))
@@ -84,32 +87,31 @@ TO_CHAR(COALESCE(o.estimated_finish_time, so.estimated_finish_time), 'HH24:MI') 
                 m.name AS material, 
                 so.quantity AS jumlah,
                 m.unit AS satuan,
-                COALESCE(NULLIF(so.customer_name,''), NULLIF(o.customer_name,''), 'Internal / Non-Pesanan') AS penerima_proyek,
+                COALESCE(NULLIF(so.customer_name,''), NULLIF(o.customer_name,''), 'Internal / Non-Pesanan') AS penerima,
+                COALESCE(so.destination, '-') AS tujuan,
                 COALESCE(NULLIF(so.customer_phone,''), NULLIF(o.customer_phone,''), '-') AS hp_penerima,
                 COALESCE(NULLIF(o.customer_email,''), '-') AS email_penerima,
-                COALESCE(so.destination, '-') AS tujuan_pengiriman,
                 COALESCE(so.driver_name, '-') AS nama_driver,
                 COALESCE(so.vehicle_number, '-') AS no_kendaraan,
                 COALESCE(
-    NULLIF(
-        CONCAT_WS(' | ',
-            CASE WHEN TRIM(o.notes) <> '' AND o.processed_by IS NULL 
-                 THEN '[Pelanggan] ' || TRIM(o.notes) END,
-            CASE WHEN TRIM(o.notes) <> '' AND o.processed_by IS NOT NULL 
-                 THEN '[Admin Order] ' || TRIM(o.notes) END,
-            CASE WHEN TRIM(so.notes) <> '' AND so.notes NOT ILIKE 'Otomatis dari%' 
-                 THEN '[Barang Keluar] ' || TRIM(so.notes) END,
-            CASE WHEN TRIM(o.admin_notes) <> '' 
-                 THEN '[Status] ' || TRIM(o.admin_notes) END
-        ),
-    ''),
-    '-'
-) AS catatan_transaksi,
+                    NULLIF(
+                        CONCAT_WS(' | ',
+                            CASE WHEN TRIM(o.notes) <> '' AND o.processed_by IS NULL 
+                                 THEN '[Pelanggan] ' || TRIM(o.notes) END,
+                            CASE WHEN TRIM(o.notes) <> '' AND o.processed_by IS NOT NULL 
+                                 THEN '[Admin Order] ' || TRIM(o.notes) END,
+                            CASE WHEN TRIM(so.notes) <> '' AND so.notes NOT ILIKE 'Otomatis dari%' 
+                                 THEN '[Barang Keluar] ' || TRIM(so.notes) END,
+                            CASE WHEN TRIM(o.admin_notes) <> '' 
+                                 THEN '[Status] ' || TRIM(o.admin_notes) END
+                        ),
+                    ''),
+                    '-'
+                ) AS catatan_transaksi,
                 COALESCE(u.name, '-') AS petugas_input,
-                
                 CASE WHEN m.type = 'raw' THEN '📦 Bahan Baku' ELSE '🏭 Produk Jadi' END AS tipe_material,
                 so.id AS stock_out_id,
-so.order_id AS order_id_ref
+                so.order_id AS order_id_ref
             FROM stock_out so 
             JOIN materials m ON so.material_id = m.id
             LEFT JOIN orders o ON so.order_id = o.id
@@ -148,11 +150,11 @@ so.order_id AS order_id_ref
 
         $summary['per_sumber'] = Database::fetchAll("
             SELECT CASE WHEN so.order_id IS NULL THEN '📋 Manual / Non-Pesanan' ELSE '🛒 Pesanan' END AS sumber,
-       COUNT(*) AS trx, SUM(so.quantity) AS qty
-FROM stock_out so
-WHERE so.out_date BETWEEN ? AND ? $bWhere
-GROUP BY 1
-ORDER BY 1
+                   COUNT(*) AS trx, SUM(so.quantity) AS qty
+            FROM stock_out so
+            WHERE so.out_date BETWEEN ? AND ? $bWhere
+            GROUP BY 1
+            ORDER BY 1
         ", $bParams);
 
         $summary['per_driver'] = Database::fetchAll("
@@ -175,9 +177,9 @@ ORDER BY 1
         ", $bParams);
         break;
 
-       case 'orders':
+case 'orders':
         $reportTitle = 'Rekap Pesanan';
-        $reportData = Database::fetchAll("
+                $reportData = Database::fetchAll("
             SELECT 
                 o.order_number AS nomor,
                 o.customer_name AS pelanggan,
@@ -189,7 +191,19 @@ ORDER BY 1
                     WHERE oi.order_id = o.id
                 ), '-') AS produk_dibeli,
                 o.created_at AS tgl_pesan,
-                CONCAT(o.delivery_date::text, ' ', COALESCE(o.delivery_time::text, '00:00')) AS tgl_kirim,
+                o.delivery_date AS tanggal_kirim,
+                o.delivery_time AS jam_berangkat,
+                TO_CHAR(o.estimated_finish_time, 'HH24:MI') AS eta_jam,
+                TO_CHAR(o.estimated_return_time, 'HH24:MI') AS etr_jam,
+                o.duration_pp AS durasi_pp_menit,
+                COALESCE(
+                    (SELECT so.driver_name FROM stock_out so WHERE so.order_id = o.id AND so.driver_name IS NOT NULL LIMIT 1), 
+                    '-'
+                ) AS nama_driver,
+                COALESCE(
+                    (SELECT so.vehicle_number FROM stock_out so WHERE so.order_id = o.id AND so.vehicle_number IS NOT NULL LIMIT 1), 
+                    '-'
+                ) AS no_kendaraan,
                 o.total_amount AS total,
                 o.status
             FROM orders o
@@ -217,7 +231,7 @@ ORDER BY 1
             round($summary['total_revenue'] / $summary['completed_orders']) : 0;
         break;
 
-    case 'product_sales':
+case 'product_sales':
         $reportTitle = 'Laporan Penjualan per Produk';
         $reportData = Database::fetchAll("
             SELECT 
@@ -241,7 +255,7 @@ ORDER BY 1
         $summary['total_products']= count($reportData);
         break;
 
-    case 'stock_summary':
+case 'stock_summary':
         $reportTitle = 'Ringkasan Stok Material';
         $extraWhere = '';
         $params = [];
@@ -350,36 +364,93 @@ if (isset($_GET['export']) && $_GET['export']==='pdf') {
     <thead>
         <tr>
        <?php if($reportData): foreach(array_keys($reportData[0]) as $col): ?>
-    <?php if (in_array($col, ['stock_out_id','order_id_ref','eta_jam'])) continue; ?>
+    <?php if (in_array($col, ['stock_out_id','order_id_ref','eta_jam','etr_jam','durasi_pp_menit','jam_berangkat','tanggal_kirim','email_penerima','hp_penerima','tujuan','nama_driver','no_kendaraan','satuan'])) continue; ?>
+    <?php
+      if ($col === 'tanggal') { 
+          echo ($type === 'stock_in') ? '<th>Tgl Masuk</th>' : '<th>Tgl &amp; Jam Kirim</th>'; 
+          continue; 
+      }
+      if ($col === 'penerima') { echo '<th>Penerima / Tujuan</th>'; continue; }
+      if ($col === 'material') { echo '<th>Material</th>'; continue; }
+    ?>
     <th><?=ucwords(str_replace('_',' ',$col))?></th>
-<?php endforeach; endif; ?>
+<?php endforeach; ?>
+
+    <?php if (in_array($type, ['stock_out', 'orders'])): ?><th>Armada</th><?php endif; ?>
+    <?php if ($type === 'stock_out'): ?><th>Kontak</th><?php endif; ?>
+<?php endif; ?>
         </tr></thead>
     <tbody>
-    <?php foreach($reportData as $row): ?>
+        <?php foreach($reportData as $row): ?>
         <tr>
         <?php foreach($row as $k=>$v): ?>
-    <?php if (in_array($k, ['stock_out_id','order_id_ref','eta_jam'])) continue; ?>
+    <?php if (in_array($k, ['stock_out_id','order_id_ref','eta_jam','etr_jam','durasi_pp_menit','jam_berangkat','tanggal_kirim','email_penerima','hp_penerima','tujuan','nama_driver','no_kendaraan','satuan',])) continue; ?>
     <td><?php
-        if (in_array($k,['total','harga_satuan','harga','total_pendapatan'])) {
-            echo $v ? formatRupiah($v) : '-';
-        } elseif ($k === 'tanggal') {
+        if (in_array($k, ['tanggal', 'tanggal_kirim'])) {
             echo formatDate($v);
-        } elseif ($k === 'tgl_pesan') {
+            $jam = $row['jam_berangkat'] ?? null;
+            $eta = $row['eta_jam'] ?? null;
+            $etr = $row['etr_jam'] ?? null;
+           if ($jam) echo ' ' . htmlspecialchars(substr($jam,0,5));
+            if ($eta || $etr) {
+                echo '<br><span style="font-size:9px;color:#555;">';
+                if ($eta) echo 'ETA ' . htmlspecialchars($eta);
+                if ($eta && $etr) echo ' → ';
+                if ($etr) echo 'ETR ' . htmlspecialchars($etr);
+                echo '</span>';
+            }
+        } elseif ($k === 'penerima') {
+            echo htmlspecialchars($v);
+            $tuj = $row['tujuan'] ?? '-';
+            $tujClean = preg_replace('/📍 Titik Lokasi Maps:\s*https?:\/\/maps\.google\.com\/\?q=[-?\d\.\,]+/i', '', $tuj);
+            $tujClean = trim($tujClean) ?: 'Titik Maps';
+            echo '<br><span style="font-size:9px;color:#777;">' . htmlspecialchars($tujClean) . '</span>';
+        } elseif ($k === 'material') {
+            if ($type === 'stock_in') {
+                echo htmlspecialchars($v);
+            } else {
+                echo htmlspecialchars($v);
+                if (!empty($row['jumlah'])) echo '<br><span style="font-size:9px;color:#dc2626;">' . formatNumber($row['jumlah']) . ' ' . htmlspecialchars($row['satuan'] ?? '') . '</span>';
+            }
+        } elseif ($k === 'jumlah' && $type === 'stock_in') {
+            echo formatNumber($v) . ' ' . htmlspecialchars($row['satuan'] ?? '');
+        } elseif (in_array($k,['total','harga_satuan','harga','total_pendapatan'])) {
+            echo $v ? formatRupiah($v) : '-';
+        } elseif ($k==='qty_terjual') {
+            echo $v ? formatNumber($v) : '0';
+        } elseif ($k === 'tgl_pesan' || $k === 'waktu_pesan') {
             echo formatDateTime($v);
-        } elseif ($k === 'tgl_kirim') {
-            $etaVal = $row['eta_jam'] ?? null;
-            echo formatDateTime($v) . ($etaVal ? ' (ETA: ' . htmlspecialchars($etaVal) . ')' : '');    // pesanan & stock_out: tanggal + jam
-                    } elseif ($k==='waktu_pesan') {
-                        echo formatDateTime($v); 
-                    } elseif ($k==='status') {
-                        echo ucfirst($v);
-                    } elseif ($k==='status_stok') {
-                        echo ucfirst(str_replace('_',' ',$v));
-                    } else {
-                        echo htmlspecialchars($v??'-');
-                    }
-            ?></td>
+        } elseif ($k==='status') {
+            echo ucfirst($v);
+        } elseif ($k==='status_stok') {
+            echo ucfirst(str_replace('_',' ',$v));
+        } else {
+            echo htmlspecialchars($v??'-');
+        }
+    ?></td>
         <?php endforeach; ?>
+        <?php if (in_array($type, ['stock_out', 'orders'])): ?>
+        <td>
+            <?php 
+            $d = $row['nama_driver'] ?? '-';
+            $p = $row['no_kendaraan'] ?? '-';
+            echo htmlspecialchars($d !== '-' ? $d : '');
+            if ($p !== '-') echo '<br><span style="font-size:9px;font-family:monospace;">' . htmlspecialchars($p) . '</span>';
+            if ($d === '-' && $p === '-') echo '-';
+            ?>
+        </td>
+        <?php endif; ?>
+        <?php if ($type === 'stock_out'): ?>
+        <td>
+            <?php
+            $hp = $row['hp_penerima'] ?? '-';
+            $em = $row['email_penerima'] ?? '-';
+            if ($hp !== '-') echo htmlspecialchars($hp);
+            if ($em !== '-') echo ($hp !== '-' ? '<br>' : '') . '<span style="font-size:9px;color:#777;">' . htmlspecialchars($em) . '</span>';
+            if ($hp === '-' && $em === '-') echo '-';
+            ?>
+        </td>
+        <?php endif; ?>
         </tr><?php endforeach; ?>
     </tbody>
     </table>
@@ -444,7 +515,7 @@ include __DIR__.'/../../partials/head.php';
                 </select>
             </div>
         </div>  
-        <?php if ($type === 'stock_out'): ?>
+        
         <div class="grid grid-2" style="gap:16px;margin-bottom:16px;" id="armada-filters">
             <div class="form-group" style="margin:0;">
                 <label class="form-label">Driver (opsional)</label>
@@ -465,7 +536,6 @@ include __DIR__.'/../../partials/head.php';
                 </select>
             </div>
         </div>
-        <?php endif; ?>
 
       <div class="grid grid-2" style="gap:16px;" id="date-range">
         <div class="form-group" style="margin:0;"><label class="form-label">Dari Tanggal</label><input type="date" name="date_from" class="form-control" value="<?=$dateFrom?>"></div>
@@ -549,19 +619,26 @@ include __DIR__.'/../../partials/head.php';
     <div class="card">
         <div class="card-header"><div class="card-title" style="font-size:14px;">🚚 Rekap per Driver</div></div>
         <div class="card-body" style="padding:0;">
-            <table class="table" style="margin:0;">
-                <thead><tr><th style="font-size:11px;">Driver</th><th style="text-align:right;font-size:11px;">Rit</th><th style="text-align:right;font-size:11px;">Qty</th></tr></thead>
-                <tbody>
-                <?php foreach($summary['per_driver'] as $pd): ?>
-                    <tr>
-                        <td style="font-size:12px;"><?=htmlspecialchars($pd['driver'])?></td>
-                        <td style="text-align:right;font-size:12px;"><?=$pd['rit']?></td>
-                        <td style="text-align:right;font-size:12px;font-weight:600;"><?=formatNumber($pd['qty'])?></td>
-                    </tr>
-                <?php endforeach; ?>
-                </tbody>
-            </table>
-        </div>
+    <table class="table" style="margin:0;">
+        <thead>
+            <tr>
+                <th style="font-size:11px;">Driver</th>
+                <th style="text-align:right;font-size:11px;">Rit</th>
+                <th style="text-align:right;font-size:11px;">Qty</th>
+            </tr>
+        </thead>
+        <tbody>
+        <?php foreach($summary['per_driver'] as $pd): ?>
+            <tr>
+                <td style="font-size:12px;"><?=htmlspecialchars($pd['driver'])?></td>
+                <td style="text-align:right;font-size:12px;"><?=$pd['rit']?></td>
+                <td style="text-align:right;font-size:12px;font-weight:600;"><?=formatNumber($pd['qty'])?></td>
+            </tr>
+        <?php endforeach; ?>
+        </tbody>
+    </table>
+</div>
+           
     </div>
 
     <div class="card">
@@ -613,95 +690,174 @@ include __DIR__.'/../../partials/head.php';
     <?php else:?>
       <div class="table-responsive">
         <table class="table">
-          <thead>
+                    <thead>
             <tr>
-            <?php foreach(array_keys($reportData[0] ?? []) as $col): ?>
-    <?php if (in_array($col, ['stock_out_id','order_id_ref','eta_jam'])) continue; ?>
-    <th><?= ucwords(str_replace('_', ' ', $col)) ?></th>
-<?php endforeach; ?>
-            </tr></thead>
-          
-            <tbody>
-            <?php foreach($reportData as $row):?>
+              <?php if (!empty($reportData)): ?>
+                <?php foreach (array_keys($reportData[0]) as $col): ?>
+                  <?php if (in_array($col, ['stock_out_id','order_id_ref','eta_jam','etr_jam','durasi_pp_menit','jam_berangkat','email_penerima','hp_penerima','tujuan','nama_driver','no_kendaraan','tanggal_kirim'])) continue; ?>
+                  <?php
+    if ($col === 'tanggal') { 
+        echo ($type === 'stock_in') ? '<th>Tgl Masuk</th>' : '<th>Tgl & Jam Kirim</th>'; 
+        continue; 
+    }
+    if ($col === 'penerima') { echo '<th>Penerima / Tujuan</th>'; continue; }
+    if ($col === 'material') { echo '<th>Material</th>'; continue; }
+    if ($col === 'satuan') { continue; }
+    if ($col === 'waktu_pesan') { echo '<th>Waktu Pesan</th>'; continue; }
+?>
+                  <th><?= ucwords(str_replace('_', ' ', $col)) ?></th>
+                <?php endforeach; ?>
+                <?php if (in_array($type, ['stock_out', 'orders'])): ?><th>Armada</th><?php endif; ?>
+                <?php if ($type === 'stock_out'): ?><th>Kontak</th><?php endif; ?>
+              <?php endif; ?>
+            </tr>
+          </thead>
+
+          <tbody>
+          <?php foreach($reportData as $row):?>
             <tr>
               <?php foreach($row as $k=>$v):?>
-                <?php if (in_array($k, ['stock_out_id','order_id_ref','eta_jam'])) continue; ?>
-                    <td style="font-size:13px;"><?php
-                    if (in_array($k,['total','harga_satuan','harga','total_pendapatan'])) {
-                        echo $v ? formatRupiah($v) : '-';
-                    } elseif ($k==='qty_terjual' || $k==='jumlah') {
-                        echo $v ? formatNumber($v) : '0';
-                    } elseif ($k === 'tanggal') {
-        echo formatDate($v);
-    } elseif ($k === 'tgl_pesan') {
-        echo formatDateTime($v);
-            } elseif ($k === 'tgl_kirim') {
-        $tglFormatted = formatDateTime($v);
-        $etaVal = $row['eta_jam'] ?? null;
-        if ($etaVal) {
-            echo $tglFormatted . ' <span style="background:#ede9fe;color:#6d28d9;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:700;margin-left:4px;white-space:nowrap;">ETA ' . htmlspecialchars($etaVal) . '</span>';
-        } else {
-            echo $tglFormatted;
-        }
-    } elseif ($k === 'waktu_pesan') {
-        echo formatDateTime($v);
-    } elseif ($k === 'nomor_surat_jalan') {
-    // Nomor SJ → clickable ke print_sj.php
-    $orderId = $row['order_id_ref'] ?? null;
-    $soId    = $row['stock_out_id'] ?? null;
-    $sjUrl   = $orderId
-        ? APP_URL.'/admin-ab/modules/stock_out/print_sj.php?type=order&id='.$orderId
-        : APP_URL.'/admin-ab/modules/stock_out/print_sj.php?type=manual&id='.$soId;
+                <?php if (in_array($k, ['stock_out_id','order_id_ref','eta_jam','etr_jam','durasi_pp_menit','jam_berangkat','email_penerima','hp_penerima','tujuan','nama_driver','no_kendaraan','tanggal_kirim','satuan'])) continue; ?>
 
-    echo '<a href="'.$sjUrl.'" target="_blank" '
-         . 'style="background:#dbeafe;color:#1e40af;padding:4px 8px;border-radius:4px;font-weight:700;'
-         . 'text-decoration:none;display:inline-flex;align-items:center;gap:5px;'
-         . 'font-family:monospace;font-size:11px;border:1px solid #bfdbfe;white-space:nowrap;" '
-         . 'title="Klik untuk cetak Surat Jalan">'
-         . htmlspecialchars($v)
-         . ' <i class="fas fa-print" style="font-size:10px;"></i></a>';
-                   } elseif ($k==='sumber_transaksi') {
-    if (str_contains($v, '🛒 Pesanan (#')) {
-        // Jika sumber dari Pesanan Online
-        preg_match('/#([A-Z0-9\-]+)/', $v, $match);
-        $ordNum     = $match[1] ?? '';
-        $targetId   = $ordNum
-            ? Database::fetchColumn("SELECT id FROM orders WHERE order_number = ?", [$ordNum])
-            : '';
-        $linkTarget = $targetId ? APP_URL.'/admin-ab/modules/orders/view.php?id='.$targetId : '#';
+                <td style="font-size:13px;">
+                <?php
+                    // === Tgl & Jam Kirim (dengan ETA → ETR) ===
+                    if (in_array($k, ['tanggal', 'tanggal_kirim'])) {
+                        $jam = $row['jam_berangkat'] ?? null;
+                        $eta = $row['eta_jam'] ?? null;
+                        $etr = $row['etr_jam'] ?? null;
+                        $dur = $row['durasi_pp_menit'] ?? null;
 
-        echo '<a href="'.$linkTarget.'" target="_blank" class="badge badge-primary" style="background:#e0e7ff;color:#3730a3;padding:4px 8px;border-radius:4px;font-weight:600;text-decoration:none;display:inline-flex;align-items:center;gap:4px;" title="Klik untuk lihat detail pesanan">'
-            .htmlspecialchars($v)
-            .' <i class="fas fa-external-link-alt" style="font-size:10px;"></i></a>';
-    } else {
-        // Jika sumber Manual / Non-Pesanan -> Arahkan langsung ke edit stock_out menggunakan stock_out_id
-        $manualId   = $row['stock_out_id'] ?? '';
-        $linkTarget = $manualId ? APP_URL.'/admin-ab/modules/stock_out/edit.php?id='.$manualId : '#';
-
-        echo '<a href="'.$linkTarget.'" target="_blank" class="badge badge-secondary" style="background:#f3f4f6;color:#374151;padding:4px 8px;border-radius:4px;font-weight:600;text-decoration:none;display:inline-flex;align-items:center;gap:4px;" title="Klik untuk edit data barang keluar manual">'
-            .htmlspecialchars($v)
-            .' <i class="fas fa-edit" style="font-size:10px;"></i></a>';
+                        echo '<div style="font-weight:600;">' . formatDate($v) . '</div>';
+                        if ($jam) {
+                            echo '<div style="font-size:11.5px;color:var(--text-muted);margin-top:1px;"><i class="fas fa-clock" style="font-size:9px;"></i> ' . htmlspecialchars(substr($jam,0,5)) . '</div>';
                         }
-                    } elseif ($k==='status') {
+                        if ($eta || $etr) {
+                            echo '<div style="display:flex;align-items:center;gap:3px;margin-top:3px;white-space:nowrap;">';
+                            if ($eta) echo '<span style="background:#dbeafe;color:#1e40af;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:700;">' . htmlspecialchars($eta) . '</span>';
+                            if ($eta && $etr) echo '<i class="fas fa-arrow-right" style="color:var(--text-muted);font-size:7px;"></i>';
+                            if ($etr) echo '<span style="background:#d1fae5;color:#065f46;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:700;">' . htmlspecialchars($etr) . '</span>';
+                            echo '</div>';
+                            if ($dur) echo '<div style="font-size:10px;color:var(--text-muted);margin-top:1px;">' . floor($dur/60) . 'j ' . ($dur%60) . 'm</div>';
+                        }
+                    }
+                    // === Penerima / Tujuan ===
+                    elseif ($k === 'penerima') {
+                        echo '<div style="font-weight:600;">' . htmlspecialchars($v) . '</div>';
+                        $tuj = $row['tujuan'] ?? '-';
+                        // Bersihkan link maps panjang
+                        $tujClean = preg_replace('/📍 Titik Lokasi Maps:\s*https?:\/\/maps\.google\.com\/\?q=[-?\d\.\,]+/i', '', $tuj);
+                        $tujClean = trim($tujClean) ?: 'Titik Maps';
+                        preg_match('/(https?:\/\/maps\.google\.com\/\?q=[-?\d\.\,]+)/i', $tuj, $m);
+                        $mapUrl = $m[1] ?? '';
+                        echo '<div style="font-size:11.5px;color:var(--text-muted);margin-top:1px;max-width:200px;" class="truncate" title="' . htmlspecialchars($tujClean) . '">' . htmlspecialchars($tujClean) . '</div>';
+                        if ($mapUrl) echo '<a href="' . htmlspecialchars($mapUrl) . '" target="_blank" style="font-size:10.5px;color:#2563eb;font-weight:600;text-decoration:none;"><i class="fas fa-map-marker-alt" style="font-size:9px;"></i> Lokasi</a>';
+                    }
+                    // === Material (dengan qty + satuan) ===
+                    elseif ($k === 'material') {
+                        if ($type === 'stock_in') {
+                            echo '<div style="font-weight:600;">' . htmlspecialchars($v) . '</div>';
+                        } else {
+                            echo '<div style="font-weight:600;">' . htmlspecialchars($v) . '</div>';
+                            if (!empty($row['jumlah'])) {
+                                echo '<div style="font-size:11.5px;color:var(--danger);font-weight:700;margin-top:1px;">' . formatNumber($row['jumlah']) . ' <span style="color:var(--text-muted);font-weight:400;">' . htmlspecialchars($row['satuan'] ?? '') . '</span></div>';
+                            }
+                        }
+                    }
+                    // === Jumlah (khusus Barang Masuk) ===
+                    elseif ($k === 'jumlah') {
+                        if ($type === 'stock_in') {
+                            echo '<div style="font-weight:700;color:var(--brand-600);">' . formatNumber($v) . ' <span style="font-size:11px;font-weight:400;color:var(--text-muted);">' . htmlspecialchars($row['satuan'] ?? '') . '</span></div>';
+                        } else {
+                            continue;
+                        }
+                    }
+                    // === Nilai uang ===
+                    elseif (in_array($k,['total','harga_satuan','harga','total_pendapatan'])) {
+                        echo $v ? formatRupiah($v) : '-';
+                    }
+                    elseif ($k==='qty_terjual') {
+                        echo $v ? formatNumber($v) : '0';
+                    }
+                    elseif ($k === 'tgl_pesan') {
+                        echo formatDateTime($v);
+                    }
+                    elseif ($k === 'waktu_pesan') {
+                        echo formatDateTime($v);
+                    }
+                    // === Nomor Surat Jalan (clickable) ===
+                    elseif ($k === 'nomor_surat_jalan') {
+                        $orderId = $row['order_id_ref'] ?? null;
+                        $soId    = $row['stock_out_id'] ?? null;
+                        $sjUrl   = $orderId
+                            ? APP_URL.'/admin-ab/modules/stock_out/print_sj.php?type=order&id='.$orderId
+                            : APP_URL.'/admin-ab/modules/stock_out/print_sj.php?type=manual&id='.$soId;
+                        echo '<a href="'.$sjUrl.'" target="_blank" style="background:#dbeafe;color:#1e40af;padding:3px 7px;border-radius:4px;font-weight:700;text-decoration:none;display:inline-flex;align-items:center;gap:4px;font-family:monospace;font-size:11px;border:1px solid #bfdbfe;white-space:nowrap;"><i class="fas fa-print" style="font-size:9px;"></i> '.htmlspecialchars($v).'</a>';
+                    }
+                    // === Sumber transaksi ===
+                    elseif ($k==='sumber_transaksi') {
+                        if (str_contains($v, '🛒 Pesanan (#')) {
+                            preg_match('/#([A-Z0-9\-]+)/', $v, $match);
+                            $ordNum     = $match[1] ?? '';
+                            $targetId   = $ordNum ? Database::fetchColumn("SELECT id FROM orders WHERE order_number = ?", [$ordNum]) : '';
+                            $linkTarget = $targetId ? APP_URL.'/admin-ab/modules/orders/view.php?id='.$targetId : '#';
+                            echo '<a href="'.$linkTarget.'" target="_blank" style="background:#e0e7ff;color:#3730a3;padding:3px 7px;border-radius:4px;font-weight:600;text-decoration:none;display:inline-flex;align-items:center;gap:4px;font-size:11px;" title="Lihat detail pesanan">'.htmlspecialchars($v).' <i class="fas fa-external-link-alt" style="font-size:9px;"></i></a>';
+                        } else {
+                            $manualId   = $row['stock_out_id'] ?? '';
+                            $linkTarget = $manualId ? APP_URL.'/admin-ab/modules/stock_out/edit.php?id='.$manualId : '#';
+                            echo '<a href="'.$linkTarget.'" target="_blank" style="background:#f3f4f6;color:#374151;padding:3px 7px;border-radius:4px;font-weight:600;text-decoration:none;display:inline-flex;align-items:center;gap:4px;font-size:11px;" title="Edit data manual">'.htmlspecialchars($v).' <i class="fas fa-edit" style="font-size:9px;"></i></a>';
+                        }
+                    }
+                    elseif ($k==='status') {
                         echo orderStatusLabel($v);
-                    } elseif ($k==='status_stok') {
+                    }
+                    elseif ($k==='status_stok') {
                         echo stockStatusLabel($v);
-                    } else {
-                        // Format teks biasa
+                    }
+                    else {
                         $safeText = htmlspecialchars($v ?? '-');
-                        
-                        // Deteksi link Maps dan ubah jadi tombol/link
                         $safeText = preg_replace(
                             '/(https?:\/\/maps\.google\.com\/\?q=[-?\d\.\,]+)/i', 
-                            '<a href="$1" target="_blank" style="color:#2563eb; font-weight:600; text-decoration:underline;"><i class="fas fa-map-marker-alt"></i> Buka Lokasi (Maps)</a>', 
+                            '<a href="$1" target="_blank" style="color:#2563eb;font-weight:600;text-decoration:underline;"><i class="fas fa-map-marker-alt"></i> Lokasi</a>', 
                             $safeText
                         );
-                        
                         echo $safeText;
                     }
-                ?></td>
-              <?php endforeach;?>
-            </tr><?php endforeach;?>
+                ?>
+                </td>
+              <?php endforeach; ?>
+
+              <?php if (in_array($type, ['stock_out', 'orders'])): ?>
+              <!-- Kolom Armada (merge driver + plat) -->
+              <td style="font-size:12px;white-space:nowrap;">
+                <?php if (!empty($row['nama_driver']) && $row['nama_driver'] !== '-'): ?>
+                  <div style="font-weight:600;"><i class="fas fa-user" style="font-size:9px;color:var(--text-muted);"></i> <?= htmlspecialchars($row['nama_driver']) ?></div>
+                <?php endif; ?>
+                <?php if (!empty($row['no_kendaraan']) && $row['no_kendaraan'] !== '-'): ?>
+                  <div style="font-size:11px;color:var(--text-muted);font-family:monospace;margin-top:1px;"><i class="fas fa-truck" style="font-size:9px;"></i> <?= htmlspecialchars($row['no_kendaraan']) ?></div>
+                <?php endif; ?>
+                <?php if ((empty($row['nama_driver']) || $row['nama_driver'] === '-') && (empty($row['no_kendaraan']) || $row['no_kendaraan'] === '-')): ?>
+                  <span style="color:var(--text-muted);">-</span>
+                <?php endif; ?>
+              </td>
+              <?php endif; ?>
+
+              <?php if ($type === 'stock_out'): ?>
+              <!-- Kolom Kontak (merge hp + email) -->
+              <td style="font-size:12px;">
+                <?php if (!empty($row['hp_penerima']) && $row['hp_penerima'] !== '-'): ?>
+                  <div><a href="tel:<?= htmlspecialchars($row['hp_penerima']) ?>" style="color:#2563eb;text-decoration:none;font-weight:600;"><?= htmlspecialchars($row['hp_penerima']) ?></a></div>
+                <?php endif; ?>
+                <?php if (!empty($row['email_penerima']) && $row['email_penerima'] !== '-'): ?>
+                  <div style="font-size:11px;color:var(--text-muted);"><?= htmlspecialchars($row['email_penerima']) ?></div>
+                <?php endif; ?>
+                <?php if ((empty($row['hp_penerima']) || $row['hp_penerima'] === '-') && (empty($row['email_penerima']) || $row['email_penerima'] === '-')): ?>
+                  <span style="color:var(--text-muted);">-</span>
+                <?php endif; ?>
+              </td>
+              <?php endif; ?>
+            </tr>
+          <?php endforeach;?>
           </tbody>
         </table>
       </div>
@@ -711,36 +867,57 @@ include __DIR__.'/../../partials/head.php';
 </div>
 <?php include __DIR__.'/../../partials/footer.php'; ?>
 <script>
-document.getElementById('report-type').addEventListener('change', function() {
-  const df = document.getElementById('material-filter');
-  const dr = document.getElementById('date-range');
-  const sourceFilter = document.getElementById('source-filter');
-  const tf = document.getElementById('material-type')?.parentElement;
-  
+document.addEventListener('DOMContentLoaded', function() {
+    const reportType = document.getElementById('report-type');
+    
+    function toggleFilters() {
+        const type = reportType.value;
+        
+        // Ambil elemen pembungkus filter
+        const elMaterial = document.getElementById('material-filter');
+        const elSource = document.getElementById('source-filter');
+        const elArmada = document.getElementById('armada-filters');
+        const elDate = document.getElementById('date-range');
+        const elMaterialType = document.getElementById('material-type')?.parentElement;
+        
+        // 1. Logika Filter Barang Keluar (stock_out)
+        if (type === 'stock_out') {
+            if (elMaterial) elMaterial.style.display = '';
+            if (elMaterialType) elMaterialType.style.display = '';
+            if (elSource) elSource.style.display = '';
+            if (elArmada) elArmada.style.display = '';
+            if (elDate) elDate.style.display = '';
+        } 
+        // 2. Logika Laporan Ringkasan Stok
+        else if (type === 'stock_summary') {
+            if (elMaterial) elMaterial.style.display = 'none';
+            if (elMaterialType) elMaterialType.style.display = '';
+            if (elSource) elSource.style.display = 'none';
+            if (elArmada) elArmada.style.display = 'none';
+            if (elDate) elDate.style.display = 'none';
+        }
+        // 3. Logika Pesanan & Penjualan Produk
+        else if (type === 'product_sales' || type === 'orders') {
+            if (elMaterial) elMaterial.style.display = 'none';
+            if (elMaterialType) elMaterialType.style.display = 'none';
+            if (elSource) elSource.style.display = 'none';
+            if (elArmada) elArmada.style.display = 'none';
+            if (elDate) elDate.style.display = '';
+        }
+        // 4. Logika Barang Masuk (default)
+        else {
+            if (elMaterial) elMaterial.style.display = '';
+            if (elMaterialType) elMaterialType.style.display = '';
+            if (elSource) elSource.style.display = 'none';
+            if (elArmada) elArmada.style.display = 'none';
+            if (elDate) elDate.style.display = '';
+        }
+    }
 
-  const showStockOut = (this.value === 'stock_out');
-
-  if (showStockOut) {
-    df.style.display = ''; dr.style.display = '';
-    if (tf) tf.style.display = '';
-    if (sourceFilter) sourceFilter.style.display = '';
+    // Jalankan saat dropdown diganti
+    reportType.addEventListener('change', toggleFilters);
     
-  } else if (this.value === 'stock_summary') {
-    df.style.display = 'none'; dr.style.display = 'none';
-    if (tf) tf.style.display = 'none';
-    if (sourceFilter) sourceFilter.style.display = 'none';
-    
-  } else if (this.value === 'product_sales' || this.value === 'orders') {
-    df.style.display = 'none'; dr.style.display = '';
-    if (tf) tf.style.display = 'none';
-    if (sourceFilter) sourceFilter.style.display = 'none';
-    
-  } else {
-    df.style.display = ''; dr.style.display = '';
-    if (tf) tf.style.display = '';
-    if (sourceFilter) sourceFilter.style.display = 'none';
-    
-  }
+    // Jalankan saat halaman pertama kali dimuat
+    toggleFilters();
 });
-document.getElementById('report-type').dispatchEvent(new Event('change'));
 </script>

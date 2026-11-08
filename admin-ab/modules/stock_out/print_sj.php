@@ -18,12 +18,16 @@ if ($type === 'order') {
     $log = Database::fetchOne("SELECT driver_name, vehicle_number, out_date FROM stock_out WHERE order_id=? LIMIT 1", [$id]);
 
     $sjNumber      = 'SJ-' . str_replace('ORD-', '', $ord['order_number']);
-    $sjDate        = $log['out_date'] ?? date('Y-m-d');
+    $sjDate        = $log['out_date'] ?? $ord['delivery_date'] ?? date('Y-m-d');
+    $sjTime        = $ord['delivery_time'] ?? null;
     $customerName  = $ord['customer_name'];
     $destination   = $ord['delivery_address'];
     $driverName    = $log['driver_name'] ?? '-';
     $vehicleNumber = $log['vehicle_number'] ?? '-';
     $notes         = $ord['notes'] ?? '-';
+    $etaTime       = $ord['estimated_finish_time'] ?? null;
+    $etrTime       = $ord['estimated_return_time'] ?? null;
+    $durasiPP      = $ord['duration_pp'] ?? null;
 
     // Ambil item material pesanan
     $sjItems = Database::fetchAll("
@@ -45,11 +49,15 @@ if ($type === 'order') {
 
     $sjNumber      = 'SJ-MAN-' . date('Ymd', strtotime($so['out_date'])) . '-' . $so['id'];
     $sjDate        = $so['out_date'];
+    $sjTime        = $so['out_time'] ?? null;
     $customerName  = $so['customer_name'] ?? 'Non-Pesanan / Internal';
     $destination   = $so['destination'];
     $driverName    = $so['driver_name'] ?? '-';
     $vehicleNumber = $so['vehicle_number'] ?? '-';
     $notes         = $so['notes'] ?? '-';
+    $etaTime       = $so['estimated_finish_time'] ?? null;
+    $etrTime       = $so['estimated_return_time'] ?? null;
+    $durasiPP      = $so['duration_pp'] ?? null;
 
     $sjItems = [[
         'material_name' => $so['material_name'],
@@ -137,6 +145,42 @@ $cp = getCompanyProfile();
             </table>
         </div>
     </div>
+
+    <!-- Jadwal Pengiriman (baru) -->
+    <?php if ($etaTime || $etrTime || $sjTime): ?>
+    <div style="border: 1px solid #1d4ed8; background: #eff6ff; padding: 10px 14px; border-radius: 4px; margin-bottom: 15px;">
+        <div style="font-size: 11px; font-weight: bold; color: #1d4ed8; text-transform: uppercase; margin-bottom: 6px; letter-spacing: 0.5px;">
+            📅 Jadwal Pengiriman Armada
+        </div>
+        <table style="width: 100%; font-size: 12px; border-collapse: collapse;">
+            <tr>
+                <td style="padding: 3px 0; width: 160px; color: #555; font-weight: bold;">📤 Berangkat dari PT</td>
+                <td style="padding: 3px 0;">: <strong><?= formatDate($sjDate) ?><?= $sjTime ? ' — ' . date('H:i', strtotime($sjTime)) : '' ?></strong></td>
+            </tr>
+            <?php if ($etaTime): ?>
+            <tr>
+                <td style="padding: 3px 0; color: #555; font-weight: bold;">📍 ETA (tiba proyek)</td>
+                <td style="padding: 3px 0;">: <strong style="color: #1d4ed8;"><?= formatDateTime($etaTime) ?></strong></td>
+            </tr>
+            <?php endif; ?>
+            <?php if ($etrTime): ?>
+            <tr>
+                <td style="padding: 3px 0; color: #555; font-weight: bold;">🏠 ETR (balik ke PT)</td>
+                <td style="padding: 3px 0;">: <strong style="color: #059669;"><?= formatDateTime($etrTime) ?></strong></td>
+            </tr>
+            <?php endif; ?>
+            <?php if ($durasiPP): ?>
+            <tr>
+                <td style="padding: 3px 0; color: #555; font-weight: bold;">⏱️ Total Durasi PP</td>
+                <td style="padding: 3px 0;">: <strong><?= floor($durasiPP / 60) > 0 ? floor($durasiPP / 60) . ' jam ' : '' ?><?= $durasiPP % 60 ?> menit</strong></td>
+            </tr>
+            <?php endif; ?>
+        </table>
+        <div style="font-size: 10px; color: #666; margin-top: 6px; font-style: italic;">
+            * Waktu bersifat estimasi. Bisa berubah sesuai kondisi lalu lintas & lapangan.
+        </div>
+    </div>
+    <?php endif; ?>
 
     <!-- Tabel Item Material -->
     <table class="sj-table">

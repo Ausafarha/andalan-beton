@@ -8,7 +8,11 @@ $params=[]; $where=['1=1'];
 if ($search){$where[]="(o.customer_name ILIKE ? OR o.order_number ILIKE ? OR o.customer_phone ILIKE ?)";$params[]="%$search%";$params[]="%$search%";$params[]="%$search%";}
 if ($status){$where[]="o.status=?";$params[]=$status;}
 $whereStr=implode(' AND ',$where);
-$sql="SELECT o.*, u.name AS processed_by_name FROM orders o LEFT JOIN users u ON o.processed_by=u.id WHERE $whereStr ORDER BY CASE o.status WHEN 'pending' THEN 1 WHEN 'processing' THEN 2 WHEN 'completed' THEN 3 ELSE 4 END, o.created_at DESC";
+$sql="SELECT o.*, u.name AS processed_by_name,
+      (SELECT so.driver_name    FROM stock_out so WHERE so.order_id = o.id AND so.driver_name    IS NOT NULL LIMIT 1) AS driver_name,
+      (SELECT so.vehicle_number FROM stock_out so WHERE so.order_id = o.id AND so.vehicle_number IS NOT NULL LIMIT 1) AS vehicle_number
+      FROM orders o LEFT JOIN users u ON o.processed_by=u.id WHERE $whereStr
+      ORDER BY CASE o.status WHEN 'pending' THEN 1 WHEN 'processing' THEN 2 WHEN 'completed' THEN 3 ELSE 4 END, o.created_at DESC";
 $paginated=paginate($sql,$params,$page);
 $counts=['all'=>Database::fetchColumn("SELECT COUNT(*) FROM orders"),'pending'=>Database::fetchColumn("SELECT COUNT(*) FROM orders WHERE status='pending'"),'processing'=>Database::fetchColumn("SELECT COUNT(*) FROM orders WHERE status='processing'"),'completed'=>Database::fetchColumn("SELECT COUNT(*) FROM orders WHERE status='completed'"),'rejected'=>Database::fetchColumn("SELECT COUNT(*) FROM orders WHERE status='rejected'")];
 include __DIR__.'/../../partials/head.php';
@@ -53,15 +57,16 @@ include __DIR__.'/../../partials/head.php';
         <table class="table">
           <thead>
             <tr>
-              <th>No. Pesanan</th>
-              <th>Pelanggan</th>
-              <th>HP</th>
-              <th>Total</th>
-              <th>Status</th>
-              <th>Tgl. Kirim</th> <!-- Kolom baru tanggal pengiriman -->
-              <th>Tgl. Pesan</th>
-              <th>Aksi</th>
-            </tr>
+  <th>No. Pesanan</th>
+  <th>Pelanggan</th>
+  <th>HP</th>
+  <th>Total</th>
+  <th>Status</th>
+  <th>Tgl. Kirim</th>
+  <th>ETA → ETR</th>
+  <th>Tgl. Pesan</th>
+  <th>Aksi</th>
+</tr>
           </thead>
           <tbody>
             <?php foreach($paginated['items'] as $ord):?>
@@ -74,6 +79,28 @@ include __DIR__.'/../../partials/head.php';
               <!-- Menampilkan Tanggal Pengiriman -->
               <td style="font-size:12.5px;font-weight:600;color:var(--brand-600);">
                 <?= !empty($ord['delivery_date']) ? date('d M Y', strtotime($ord['delivery_date'])) : '-' ?>
+              </td>
+              <!-- Kolom ETA → ETR -->
+              <td style="white-space:nowrap;">
+                <?php if (!empty($ord['estimated_finish_time'])): ?>
+                  <div style="display:flex;align-items:center;gap:4px;font-size:11.5px;">
+                    <span style="background:#dbeafe;color:#1e40af;padding:1px 6px;border-radius:4px;font-weight:600;"><?= date('H:i', strtotime($ord['estimated_finish_time'])) ?></span>
+                    <?php if (!empty($ord['estimated_return_time'])): ?>
+                      <i class="fas fa-arrow-right" style="color:var(--text-muted);font-size:8px;"></i>
+                      <span style="background:#d1fae5;color:#065f46;padding:1px 6px;border-radius:4px;font-weight:600;"><?= date('H:i', strtotime($ord['estimated_return_time'])) ?></span>
+                    <?php endif; ?>
+                  </div>
+                  <?php if (!empty($ord['driver_name'])): ?>
+                    <div style="font-size:10.5px;color:var(--text-muted);margin-top:2px;">
+                      <i class="fas fa-user" style="font-size:9px;"></i> <?= htmlspecialchars($ord['driver_name']) ?>
+                      <?php if (!empty($ord['vehicle_number'])): ?>
+                        · <span style="font-family:monospace;font-size:10px;"><?= htmlspecialchars($ord['vehicle_number']) ?></span>
+                      <?php endif; ?>
+                    </div>
+                  <?php endif; ?>
+                <?php else: ?>
+                  <span style="color:var(--text-muted);font-size:12px;">-</span>
+                <?php endif; ?>
               </td>
               <td style="font-size:12px;color:var(--text-muted);"><?=formatDate($ord['created_at'],'d M Y H:i')?></td>
               <td>

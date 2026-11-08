@@ -327,3 +327,138 @@ function getCompanyProfile(): array {
     }
     return $profile;
 }
+
+// ============================================================
+// Operational Helpers — Durasi PP / ETA / ETR Armada
+// ============================================================
+
+// Kecepatan rata-rata armada (km/jam)
+define('AVG_SPEED_KMH', 40);
+
+// Faktor jalan aktual vs garis lurus (Haversine)
+define('ROAD_FACTOR', 1.35);
+
+// Waktu bongkar/cor default (menit)
+define('UNLOAD_BUFFER_MIN', 30);
+
+// Waktu cuci molen setelah cor (menit)
+define('WASH_BUFFER_MIN', 30);
+
+// Koordinat PT default (fallback jika company_profile.pt_latitude kosong)
+define('PT_LATITUDE', -7.2296254);
+define('PT_LONGITUDE', 108.9280746);
+
+// Fallback durasi PP (menit) untuk data lama yang belum punya estimated_return_time
+define('FALLBACK_DURATION_PP_MIN', 120);
+
+/**
+ * Hitung jarak antara 2 koordinat (km) — rumus Haversine
+ */
+function haversineKm(float $lat1, float $lng1, float $lat2, float $lng2): float {
+    $R    = 6371;
+    $dLat = deg2rad($lat2 - $lat1);
+    $dLng = deg2rad($lng2 - $lng1);
+    $a    = sin($dLat / 2) ** 2
+          + cos(deg2rad($lat1)) * cos(deg2rad($lat2)) * sin($dLng / 2) ** 2;
+    return $R * 2 * atan2(sqrt($a), sqrt(1 - $a));
+}
+
+/**
+ * Ekstrak koordinat dari string alamat yang mengandung URL Google Maps
+ */
+function extractCoordsFromAddress(?string $address): ?array {
+    if (!$address) return null;
+    if (preg_match('/maps\.google\.com\/\?q=(-?\d+\.\d+),(-?\d+\.\d+)/i', $address, $m)) {
+        return ['lat' => (float)$m[1], 'lng' => (float)$m[2]];
+    }
+    return null;
+}
+
+/**
+ * Ambil koordinat PT — prioritas company_profile, fallback ke konstanta
+ */
+function getPtCoords(): array {
+    $cp  = getCompanyProfile();
+    $lat = !empty($cp['pt_latitude'])  ? (float)$cp['pt_latitude']  : PT_LATITUDE;
+    $lng = !empty($cp['pt_longitude']) ? (float)$cp['pt_longitude'] : PT_LONGITUDE;
+    return ['lat' => $lat, 'lng' => $lng];
+}
+
+/**
+ * Hitung jarak PT → proyek (km) dengan road factor
+ */
+function calcDistanceKm(string $deliveryAddress): ?float {
+    $dest = extractCoordsFromAddress($deliveryAddress);
+    if (!$dest) return null;
+    $pt = getPtCoords();
+    return haversineKm($pt['lat'], $pt['lng'], $dest['lat'], $dest['lng']) * ROAD_FACTOR;
+}
+
+/**
+ * Hitung total durasi PP (menit)
+ */
+function calcDurationPP(float $distanceKm, ?int $overrideUnloadMin = null): int {
+    $travelMin = ($distanceKm / AVG_SPEED_KMH) * 60;
+    $unloadMin = $overrideUnloadMin ?? UNLOAD_BUFFER_MIN;
+    return (int) round(2 * $travelMin + $unloadMin + WASH_BUFFER_MIN);
+}
+
+/**
+ * Hitung ETA (timestamp tiba di proyek)
+ */
+function calcETA(string $tanggal, string $outTime, float $distanceKm, ?int $overrideUnloadMin = null): string {
+    $travelMin = ($distanceKm / AVG_SPEED_KMH) * 60;
+    $ts        = strtotime("$tanggal $outTime") + (int) round($travelMin * 60);
+    return date('Y-m-d H:i:s', $ts);
+}
+
+/**
+ * Hitung ETR (timestamp balik ke PT)
+ */
+function calcETR(string $tanggal, string $outTime, float $distanceKm, ?int $overrideUnloadMin = null): string {
+    $durPP = calcDurationPP($distanceKm, $overrideUnloadMin);
+    $ts    = strtotime("$tanggal $outTime") + ($durPP * 60);
+    return date('Y-m-d H:i:s', $ts);
+}
+
+/**
+ * Ambil semua armada yang SIBUK pada rentang waktu tertentu
+ */
+function getBusyArmadaForRange(string $outDateTime, string $returnDateTime, array $excludeStockOutIds = []): array {
+    $sql = "
+        SELECT so.id,
+               COALESCE(so.driver_name, '')    AS driver_name,
+               COALESCE(so.vehicle_number, '') AS vehicle_number
+        FROM stock_out so
+        LEFT JOIN orders o ON so.order_id = o.id
+        WHERE (o.status IS NULL OR o.status != 'rejected')
+          AND (COALESCE(so.delivery_date, so.out_date)
+               + COALESCE(so.out_time, o.delivery_time, '00:00'::time)) < ?::timestamp
+          AND COALESCE(
+                so.estimated_return_time,
+                (COALESCE(so.delivery_date, so.out_date)
+                 + COALESCE(so.out_time, o.delivery_time, '00:00'::time)
+                 + INTERVAL '2 hours')
+              ) > ?::timestamp
+    ";
+    $params = [$returnDateTime, $outDateTime];
+    if (!empty($excludeStockOutIds)) {
+        $ph    = implode(',', array_fill(0, count($excludeStockOutIds), '?'));
+        $sql  .= " AND so.id NOT IN ($ph)";
+        $params = array_merge($params, $excludeStockOutIds);
+    }
+    return Database::fetchAll($sql, $params);
+}
+
+/**
+ * Filter daftar armada yang available (tidak sibuk)
+ */
+function filterAvailableArmada(array $busyRows, array $allDrivers, array $allVehicles): array {
+    $busyDrivers  = array_filter(array_column($busyRows, 'driver_name'));
+    $busyVehicles = array_filter(array_column($busyRows, 'vehicle_number'));
+
+    $drivers  = array_values(array_filter($allDrivers,  fn($d) => !in_array($d['name'], $busyDrivers,  true)));
+    $vehicles = array_values(array_filter($allVehicles, fn($v) => !in_array($v['plate_number'], $busyVehicles, true)));
+
+    return ['drivers' => $drivers, 'vehicles' => $vehicles];
+}

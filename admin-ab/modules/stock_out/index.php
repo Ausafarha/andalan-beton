@@ -45,46 +45,107 @@ include __DIR__.'/../../partials/head.php';
     <?php else:?>
       <div class="table-responsive">
         <table class="table">
-          <thead><tr><th>No</th><th>Tgl. Kirim</th><th>Material</th><th>Jumlah</th><th>Pelanggan</th><th>Tujuan</th><th>Driver</th><th>Kendaraan</th><th>Oleh</th><th>Aksi</th></tr></thead>
+          <thead>
+            <tr>
+              <th>No</th>
+              <th>Tgl. Kirim</th>
+              <th>Material</th>
+              <th>Pelanggan / Tujuan</th>
+              <th>Driver / Kendaraan</th>
+              <th>ETA → ETR</th>
+              <th>Sumber</th>
+              <th>Aksi</th>
+            </tr>
+          </thead>
           <tbody>
 <?php foreach($paginated['items'] as $i=>$row):?>
-            <?php 
-                // Pewarnaan latar baris dan label referensi ringkas tanpa kolom tambahan
+            <?php
                 $rowStyle = '';
-                $badgeRef = '';
                 if (!empty($row['order_id'])) {
-                    if (str_starts_with($row['order_number'] ?? '', 'ORD-2026-')) {
-                        $rowStyle = 'background-color: #e0f2fe;'; // Biru muda cerah (Online Web)
-                        $badgeRef = '<br><span style="font-size:10.5px;color:#0369a1;font-weight:600;"><i class="fas fa-globe"></i> '.htmlspecialchars($row['order_number']).'</span>';
+                    if (str_starts_with($row['order_number'] ?? '', 'ORD-'.date('Y'))) {
+                        $rowStyle = 'background-color: #e0f2fe;';
+                        $sourceBadge = '<span style="font-size:10.5px;color:#0369a1;font-weight:600;"><i class="fas fa-globe"></i> '.htmlspecialchars($row['order_number']).'</span>';
                     } else {
-                        $rowStyle = 'background-color: #dcfce7;'; // Hijau muda cerah (Manual Admin)
-                        $badgeRef = '<br><span style="font-size:10.5px;color:#15803d;font-weight:600;"><i class="fas fa-user-edit"></i> '.htmlspecialchars($row['order_number']).'</span>';
+                        $rowStyle = 'background-color: #dcfce7;';
+                        $sourceBadge = '<span style="font-size:10.5px;color:#15803d;font-weight:600;"><i class="fas fa-user-edit"></i> '.htmlspecialchars($row['order_number']).'</span>';
                     }
+                } else {
+                    $sourceBadge = '<span style="font-size:10.5px;color:#6b7280;font-weight:600;"><i class="fas fa-edit"></i> Manual</span>';
                 }
             ?>
             <tr style="<?= $rowStyle ?>">
               <td style="color:var(--text-muted);font-size:12px;"><?=($page-1)*PER_PAGE+$i+1?></td>
-              <td style="font-size:13px;font-weight:600;"><?=formatDate($row['out_date'])?></td>
-              <td style="font-weight:600;font-size:13.5px;"><?=htmlspecialchars($row['material_name'])?></td>
-              <td style="font-weight:700;color:var(--danger);"><?=formatNumber($row['quantity'])?> <span style="font-size:12px;font-weight:400;color:var(--text-muted);"><?=$row['unit']?></span></td>
-              <td style="font-size:13px;"><?=htmlspecialchars($row['customer_name']??'-')?><?=$badgeRef?></td>
-              <td style="font-size:13px;max-width:160px;" class="truncate"><?=htmlspecialchars($row['destination']??'-')?></td>
-              <td style="font-size:13px;"><?=htmlspecialchars($row['driver_name']??'-')?></td>
-              <td style="font-size:12px;" class="text-mono"><?=htmlspecialchars($row['vehicle_number']??'-')?></td>
-              <td style="font-size:13px;"><?=htmlspecialchars($row['processed_by_name']??'-')?></td>
-              <td>
-  <div class="actions">
-    <!-- Tombol Cetak Surat Jalan -->
-    <?php if ($row['order_id']): ?>
-      <a href="<?=APP_URL?>/admin-ab/modules/stock_out/print_sj.php?type=order&id=<?=$row['order_id']?>" target="_blank" class="btn btn-sm btn-primary" data-tooltip="Cetak Surat Jalan"><i class="fas fa-print"></i></a>
-      <a href="<?=APP_URL?>/admin-ab/modules/orders/view.php?id=<?=$row['order_id']?>" class="btn btn-sm btn-info" data-tooltip="Lihat Pesanan"><i class="fas fa-eye"></i></a>
-    <?php else: ?>
-      <a href="<?=APP_URL?>/admin-ab/modules/stock_out/print_sj.php?type=manual&id=<?=$row['id']?>" target="_blank" class="btn btn-sm btn-primary" data-tooltip="Cetak Surat Jalan"><i class="fas fa-print"></i></a>
-      <a href="<?=APP_URL?>/admin-ab/modules/stock_out/edit.php?id=<?=$row['id']?>" class="btn btn-sm btn-secondary" data-tooltip="Edit Manual"><i class="fas fa-edit"></i></a>
-      <button onclick="confirmDelete('<?=APP_URL?>/admin-ab/modules/stock_out/delete.php?id=<?=$row['id']?>&token=<?=csrfToken()?>','distribusi ini')" class="btn btn-sm btn-danger" data-tooltip="Hapus"><i class="fas fa-trash"></i></button>
-    <?php endif; ?>
+              <td style="font-size:12.5px;white-space:nowrap;">
+                <div style="font-weight:600;"><?=formatDate($row['out_date'])?></div>
+                <?php if(!empty($row['out_time'])): ?>
+                  <div style="color:var(--text-muted);font-size:11px;margin-top:1px;"><i class="fas fa-clock" style="font-size:9px;"></i> <?=date('H:i', strtotime($row['out_time']))?></div>
+                <?php endif; ?>
+              </td>
+              <td style="font-size:13px;">
+                <div style="font-weight:600;"><?=htmlspecialchars($row['material_name'])?></div>
+                <div style="font-size:11.5px;color:var(--danger);font-weight:700;"><?=formatNumber($row['quantity'])?> <span style="font-weight:400;color:var(--text-muted);"><?=$row['unit']?></span></div>
+              </td>
+              <td style="font-size:12.5px;max-width:220px;">
+  <?php
+    $destRaw    = $row['destination'] ?? '';
+    $mapUrl     = '';
+    $destClean  = $destRaw;
+    if ($destRaw && preg_match('/(https?:\/\/maps\.google\.com\/\?q=[-?\d\.\,]+)/i', $destRaw, $m)) {
+        $mapUrl    = $m[1];
+        $destClean = trim(preg_replace('/📍 Titik Lokasi Maps:\s*https?:\/\/maps\.google\.com\/\?q=[-?\d\.\,]+/i', '', $destRaw));
+    }
+  ?>
+  <?php if(!empty($row['customer_name'])): ?>
+    <div style="font-weight:600;"><?=htmlspecialchars($row['customer_name'])?></div>
+  <?php endif; ?>
+  <div style="color:var(--text-muted);font-size:11.5px;margin-top:1px;" class="truncate" title="<?=htmlspecialchars($destClean ?: '-')?>">
+    <?=htmlspecialchars($destClean ?: '-')?>
   </div>
+  <?php if($mapUrl): ?>
+    <a href="<?=htmlspecialchars($mapUrl)?>" target="_blank"
+       style="display:inline-flex;align-items:center;gap:4px;margin-top:3px;font-size:10.5px;font-weight:600;color:#2563eb;background:#dbeafe;padding:2px 7px;border-radius:4px;text-decoration:none;border:1px solid #bfdbfe;"
+       title="Buka lokasi di Google Maps">
+      <i class="fas fa-map-marker-alt" style="font-size:9px;"></i> Lokasi
+    </a>
+  <?php endif; ?>
 </td>
+              <td style="font-size:12.5px;">
+                <div style="font-weight:600;"><?=htmlspecialchars($row['driver_name']??'-')?></div>
+                <?php if(!empty($row['vehicle_number'])): ?>
+                  <div style="font-size:11px;color:var(--text-muted);font-family:monospace;margin-top:1px;"><?=htmlspecialchars($row['vehicle_number'])?></div>
+                <?php endif; ?>
+              </td>
+              <td style="white-space:nowrap;">
+                <?php if(!empty($row['estimated_finish_time'])): ?>
+                  <div style="display:flex;align-items:center;gap:4px;font-size:11.5px;">
+                    <span style="background:#dbeafe;color:#1e40af;padding:1px 6px;border-radius:4px;font-weight:600;"><?=date('H:i', strtotime($row['estimated_finish_time']))?></span>
+                    <?php if(!empty($row['estimated_return_time'])): ?>
+                      <i class="fas fa-arrow-right" style="color:var(--text-muted);font-size:8px;"></i>
+                      <span style="background:#d1fae5;color:#065f46;padding:1px 6px;border-radius:4px;font-weight:600;"><?=date('H:i', strtotime($row['estimated_return_time']))?></span>
+                    <?php endif; ?>
+                  </div>
+                  <?php if(!empty($row['duration_pp'])): ?>
+                    <div style="font-size:10.5px;color:var(--text-muted);margin-top:2px;">
+                      Durasi: <?=floor($row['duration_pp']/60)>0?floor($row['duration_pp']/60).'j ':''?><?=$row['duration_pp']%60?>m
+                    </div>
+                  <?php endif; ?>
+                <?php else: ?>
+                  <span style="color:var(--text-muted);font-size:12px;">-</span>
+                <?php endif; ?>
+              </td>
+              <td><?=$sourceBadge?></td>
+              <td>
+                <div class="actions">
+                  <?php if ($row['order_id']): ?>
+                    <a href="<?=APP_URL?>/admin-ab/modules/stock_out/print_sj.php?type=order&id=<?=$row['order_id']?>" target="_blank" class="btn btn-sm btn-primary" data-tooltip="Cetak Surat Jalan"><i class="fas fa-print"></i></a>
+                    <a href="<?=APP_URL?>/admin-ab/modules/orders/view.php?id=<?=$row['order_id']?>" class="btn btn-sm btn-info" data-tooltip="Lihat Pesanan"><i class="fas fa-eye"></i></a>
+                  <?php else: ?>
+                    <a href="<?=APP_URL?>/admin-ab/modules/stock_out/print_sj.php?type=manual&id=<?=$row['id']?>" target="_blank" class="btn btn-sm btn-primary" data-tooltip="Cetak Surat Jalan"><i class="fas fa-print"></i></a>
+                    <a href="<?=APP_URL?>/admin-ab/modules/stock_out/edit.php?id=<?=$row['id']?>" class="btn btn-sm btn-secondary" data-tooltip="Edit Manual"><i class="fas fa-edit"></i></a>
+                    <button onclick="confirmDelete('<?=APP_URL?>/admin-ab/modules/stock_out/delete.php?id=<?=$row['id']?>&token=<?=csrfToken()?>','distribusi ini')" class="btn btn-sm btn-danger" data-tooltip="Hapus"><i class="fas fa-trash"></i></button>
+                  <?php endif; ?>
+                </div>
+              </td>
             </tr>
             <?php endforeach;?>
           </tbody>

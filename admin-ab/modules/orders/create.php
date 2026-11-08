@@ -3,28 +3,49 @@ require_once __DIR__ . '/../../../config/database.php';
 require_once __DIR__ . '/../../../config/app.php';
 initSession(); requireLogin();
 
-$pageTitle = 'Tambah Pesanan Baru ';
+$pageTitle = 'Tambah Pesanan Baru';
 $errors = [];
-$user = currentUser();
+$user   = currentUser();
 
-// Ambil daftar material aktif bertipe product
+// Material aktif bertipe product
 $materials = Database::fetchAll("SELECT id, name, unit, price, current_stock FROM materials WHERE type = 'product' AND is_active = true ORDER BY name");
 
-// Ambil daftar supir & kendaraan yang aktif untuk dropdown anti-nabrak
-$drivers = Database::fetchAll("SELECT name FROM drivers WHERE is_active = true ORDER BY name ASC");
+// Driver & Kendaraan aktif
+$drivers  = Database::fetchAll("SELECT name FROM drivers WHERE is_active = true ORDER BY name ASC");
 $vehicles = Database::fetchAll("SELECT plate_number, vehicle_type FROM vehicles WHERE is_active = true ORDER BY plate_number ASC");
 
+// Jadwal aktif untuk filter JS (fallback +2 jam untuk data lama tanpa estimated_return_time)
+$activeSchedules = Database::fetchAll("
+    SELECT so.id, so.order_id, so.driver_name, so.vehicle_number,
+           COALESCE(so.delivery_date, so.out_date) AS delivery_date,
+           COALESCE(so.out_time, o.delivery_time, '00:00') AS out_time,
+           COALESCE(
+               so.estimated_return_time,
+               (COALESCE(so.delivery_date, so.out_date)
+                + COALESCE(so.out_time, o.delivery_time, '00:00'::time)
+                + INTERVAL '2 hours')
+           ) AS estimated_return_time,
+           COALESCE(o.status, 'manual') AS order_status,
+           COALESCE(NULLIF(so.destination,''), NULLIF(o.delivery_address,''), '-') AS destination
+    FROM stock_out so
+    LEFT JOIN orders o ON so.order_id = o.id
+    WHERE (o.status IS NULL OR o.status != 'rejected')
+      AND NOT (so.order_id IS NOT NULL AND o.id IS NULL)
+");
+
+// State form
 $data = [
     'customer_name'    => '',
     'customer_phone'   => '',
     'customer_email'   => '',
     'delivery_address' => '',
-    'delivery_date'    => date('Y-m-d'), // Tambahan tanggal pengiriman
+    'delivery_date'    => date('Y-m-d'),
+    'delivery_time'    => date('H:i'),
+    'override_unload'  => UNLOAD_BUFFER_MIN,
     'driver_name'      => '',
     'vehicle_number'   => '',
     'notes'            => '',
-    'status'           => 'completed', 
-    'items'            => []
+    'status'           => 'completed',
 ];
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -36,59 +57,68 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $data['customer_email']   = post('customer_email') ?: null;
         $data['delivery_address'] = post('delivery_address');
         $data['delivery_date']    = post('delivery_date') ?: date('Y-m-d');
-        $data['notes']            = post('notes') ?: null;
-        $data['status']           = post('status') ?: 'completed';
+        $data['delivery_time']    = post('delivery_time') ?: date('H:i');
+        $data['override_unload']  = post('override_unload') !== '' ? max(1, min(180, postInt('override_unload'))) : UNLOAD_BUFFER_MIN;
         $data['driver_name']      = post('driver_name') ?: null;
         $data['vehicle_number']   = post('vehicle_number') ?: null;
-        
+        $data['notes']            = post('notes') ?: null;
+        $data['status']           = post('status') ?: 'completed';
+
         $materialIds = $_POST['material_ids'] ?? [];
         $quantities  = $_POST['quantities'] ?? [];
         $prices      = $_POST['prices'] ?? [];
 
-        if (empty($data['customer_name']))  $errors[] = 'Nama pelanggan wajib diisi.';
-        if (empty($data['customer_phone'])) $errors[] = 'Nomor HP pelanggan wajib diisi.';
+        // Validasi dasar
+        if (empty($data['customer_name']))    $errors[] = 'Nama pelanggan wajib diisi.';
+        if (empty($data['customer_phone']))   $errors[] = 'Nomor HP pelanggan wajib diisi.';
         if (empty($data['delivery_address'])) $errors[] = 'Alamat pengiriman wajib diisi.';
-        if (empty($data['delivery_date']))  $errors[] = 'Tanggal pengiriman wajib diisi.';
-        if (empty($materialIds))            $errors[] = 'Pilih minimal satu item material.';
-        
+        if (empty($data['delivery_date']))    $errors[] = 'Tanggal pengiriman wajib diisi.';
+        if (empty($materialIds))              $errors[] = 'Pilih minimal satu item material.';
+
         if (in_array($data['status'], ['completed', 'processing'])) {
-             if (empty($data['driver_name']))    $errors[] = 'Pilih driver pengiriman saat pesanan diproses/selesai.';
-             if (empty($data['vehicle_number'])) $errors[] = 'Pilih kendaraan pengiriman saat pesanan diproses/selesai.';
+            if (empty($data['driver_name']))    $errors[] = 'Pilih driver pengiriman.';
+            if (empty($data['vehicle_number'])) $errors[] = 'Pilih kendaraan pengiriman.';
         }
 
-$data['delivery_time'] = post('delivery_time') ?: date('H:i');
+        // Hitung jarak & durasi otomatis
+        $coords       = extractCoordsFromAddress($data['delivery_address']);
+        $previewCalc  = null;
 
-        // Peringatan Pintar (Soft Warning) untuk Driver & Kendaraan di Tanggal yang Sama
-        $warningMessages = [];
-        if (in_array($data['status'], ['completed', 'processing']) && !empty($data['driver_name'])) {
-            $activeDriver = Database::fetchOne("
-                SELECT so.id FROM stock_out so
-                LEFT JOIN orders o ON so.order_id = o.id
-                WHERE so.driver_name = ? AND (COALESCE(o.delivery_date, so.out_date)) = ?
-                LIMIT 1
-            ", [$data['driver_name'], $data['delivery_date']]);
+        if (!$coords) {
+            $errors[] = 'Lokasi proyek belum ditandai di peta. Klik peta untuk menandai titik pengiriman.';
+        } else {
+            $distanceKm  = calcDistanceKm($data['delivery_address']);
+            $durationPP  = calcDurationPP($distanceKm, $data['override_unload']);
+            $eta         = calcETA($data['delivery_date'], $data['delivery_time'], $distanceKm, $data['override_unload']);
+            $etr         = calcETR($data['delivery_date'], $data['delivery_time'], $distanceKm, $data['override_unload']);
 
-            if ($activeDriver) {
-                $warningMessages[] = "Driver '{$data['driver_name']}' sudah memiliki jadwal pengiriman lain pada tanggal {$data['delivery_date']}. (Ritase bolak-balik / pastikan waktu aman).";
+            $previewCalc = [
+                'distance_km' => $distanceKm,
+                'duration_pp' => $durationPP,
+                'eta'         => $eta,
+                'etr'         => $etr,
+            ];
+
+            // Cek bentrok armada
+            if (in_array($data['status'], ['completed', 'processing'])) {
+                $busy = getBusyArmadaForRange(
+                    "{$data['delivery_date']} {$data['delivery_time']}:00",
+                    $etr
+                );
+                $busyDrivers  = array_filter(array_column($busy, 'driver_name'));
+                $busyVehicles = array_filter(array_column($busy, 'vehicle_number'));
+
+                if ($data['driver_name'] && in_array($data['driver_name'], $busyDrivers, true)) {
+                    $errors[] = "Driver '{$data['driver_name']}' sedang bertugas pada rentang waktu tersebut. Pilih driver lain.";
+                }
+                if ($data['vehicle_number'] && in_array($data['vehicle_number'], $busyVehicles, true)) {
+                    $errors[] = "Kendaraan '{$data['vehicle_number']}' sedang bertugas pada rentang waktu tersebut. Pilih kendaraan lain.";
+                }
             }
         }
-
-        if (in_array($data['status'], ['completed', 'processing']) && !empty($data['vehicle_number'])) {
-            $activeVehicle = Database::fetchOne("
-                SELECT so.id FROM stock_out so
-                LEFT JOIN orders o ON so.order_id = o.id
-                WHERE so.vehicle_number = ? AND (COALESCE(o.delivery_date, so.out_date)) = ?
-                LIMIT 1
-            ", [$data['vehicle_number'], $data['delivery_date']]);
-
-            if ($activeVehicle) {
-                $warningMessages[] = "Kendaraan '{$data['vehicle_number']}' sudah tercatat ditugaskan pada tanggal {$data['delivery_date']}.";
-            }
-        }
-
 
         // Validasi item & stok
-        $orderItems = [];
+        $orderItems  = [];
         $totalAmount = 0;
 
         foreach ($materialIds as $idx => $mId) {
@@ -101,8 +131,7 @@ $data['delivery_time'] = post('delivery_time') ?: date('H:i');
                 if ($mat && $qty > $mat['current_stock']) {
                     $errors[] = "Stok {$mat['name']} tidak mencukupi. Tersedia: {$mat['current_stock']}";
                 }
-
-                $subtotal = $qty * $price;
+                $subtotal     = $qty * $price;
                 $totalAmount += $subtotal;
                 $orderItems[] = [
                     'material_id'    => $mId,
@@ -116,26 +145,27 @@ $data['delivery_time'] = post('delivery_time') ?: date('H:i');
         if (empty($orderItems) && empty($errors)) {
             $errors[] = 'Jumlah barang harus lebih dari 0.';
         }
-        if (!empty($warningMessages)) {
-            setFlash('warning', '⚠️ Perhatian: ' . implode(' | ', $warningMessages));
-        }
-        if (empty($errors)) {
+
+        // Simpan
+        if (empty($errors) && $previewCalc) {
             $orderNumber = 'ORD-' . date('Ymd') . '-' . strtoupper(substr(uniqid(), -4));
 
-            // Simpan ke tabel orders
             $orderId = Database::insert('orders', [
-                'order_number'     => $orderNumber,
-                'customer_name'    => $data['customer_name'],
-                'customer_phone'   => $data['customer_phone'],
-                'customer_email'   => $data['customer_email'],
-                'delivery_address' => $data['delivery_address'],
-                'delivery_date'    => $data['delivery_date'],
-                'delivery_time'    => $data['delivery_time'],
-                'notes'            => $data['notes'],
-                'status'           => $data['status'],
-                'total_amount'     => $totalAmount,
-                'processed_by'     => $user['id'],
-                'processed_at'     => date('Y-m-d H:i:s')
+                'order_number'          => $orderNumber,
+                'customer_name'         => $data['customer_name'],
+                'customer_phone'        => $data['customer_phone'],
+                'customer_email'        => $data['customer_email'],
+                'delivery_address'      => $data['delivery_address'],
+                'delivery_date'         => $data['delivery_date'],
+                'delivery_time'         => $data['delivery_time'],
+                'notes'                 => $data['notes'],
+                'status'                => $data['status'],
+                'total_amount'          => $totalAmount,
+                'processed_by'          => $user['id'],
+                'processed_at'          => date('Y-m-d H:i:s'),
+                'duration_pp'           => $previewCalc['duration_pp'],
+                'estimated_finish_time' => $previewCalc['eta'],
+                'estimated_return_time' => $previewCalc['etr'],
             ]);
 
             foreach ($orderItems as $item) {
@@ -150,44 +180,35 @@ $data['delivery_time'] = post('delivery_time') ?: date('H:i');
                 if (in_array($data['status'], ['completed', 'processing'])) {
                     Database::query("UPDATE materials SET current_stock = current_stock - ? WHERE id = ?", [$item['quantity'], $item['material_id']]);
 
-                   Database::insert('stock_out', [
-                     'material_id'   => $item['material_id'],
-                     'order_id'      => $orderId,
-                     'quantity'      => $item['quantity'],
-                     'destination'   => $data['delivery_address'],
-                     'customer_name' => $data['customer_name'],
-                     'driver_name'   => $data['driver_name'],
-                     'vehicle_number'=> $data['vehicle_number'],
-                     'notes'         => "Otomatis dari Pesanan Manual #{$orderNumber}",
-                     'processed_by'  => $user['id'],
-                     'out_date'      => $data['delivery_date'],
-                     'out_time'      => $data['delivery_time']
+                    Database::insert('stock_out', [
+                        'material_id'           => $item['material_id'],
+                        'order_id'              => $orderId,
+                        'quantity'              => $item['quantity'],
+                        'destination'           => $data['delivery_address'],
+                        'customer_name'         => $data['customer_name'],
+                        'driver_name'           => $data['driver_name'],
+                        'vehicle_number'        => $data['vehicle_number'],
+                        'notes'                 => "Otomatis dari Pesanan Manual #{$orderNumber}",
+                        'processed_by'          => $user['id'],
+                        'out_date'              => $data['delivery_date'],
+                        'out_time'              => $data['delivery_time'],
+                        'delivery_date'         => $data['delivery_date'],
+                        'duration_pp'           => $previewCalc['duration_pp'],
+                        'estimated_finish_time' => $previewCalc['eta'],
+                        'estimated_return_time' => $previewCalc['etr'],
                     ]);
                 }
             }
 
             logActivity('create', 'orders', "Membuat pesanan manual: {$orderNumber}");
-            setFlash('success', 'Pesanan baru berhasil dibuat. Silakan isi ETA lalu kirim ke customer via WA.');
+            setFlash('success', 'Pesanan berhasil dibuat. ETA & ETR dihitung otomatis.');
             redirect(APP_URL . '/admin-ab/modules/orders/view.php?id=' . $orderId);
         }
     }
 }
-// Ambil data jadwal aktif untuk validasi bentrok di Frontend JS
-$activeSchedules = Database::fetchAll("
-    SELECT so.id, so.order_id, so.driver_name, so.vehicle_number, 
-           COALESCE(o.delivery_date, so.out_date) as delivery_date, 
-           COALESCE(so.out_time, o.delivery_time, '00:00') as out_time, 
-           COALESCE(o.status, 'manual') as order_status,
-           COALESCE(NULLIF(so.destination,''), NULLIF(o.delivery_address,''), '-') as destination
-    FROM stock_out so 
-    LEFT JOIN orders o ON so.order_id = o.id
-    WHERE (o.status IS NULL OR o.status != 'rejected') 
-      AND NOT (so.order_id IS NOT NULL AND o.id IS NULL)
-");
 
 include __DIR__ . '/../../partials/head.php';
 ?>
-<!-- Leaflet Maps CSS & JS -->
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 
@@ -208,125 +229,144 @@ include __DIR__ . '/../../partials/head.php';
 
 <form method="POST" id="form-order">
   <?= csrfField() ?>
-  <div class="grid" style="grid-template-columns:2fr 1fr;gap:20px;">
-    
-    <div>
-      <div class="card mb-20">
-        <div class="card-header"><div class="card-title">Informasi Pelanggan & Pengiriman</div></div>
-        <div class="card-body">
-          <div class="grid grid-2">
-            <div class="form-group">
-              <label class="form-label">Nama Pelanggan <span>*</span></label>
-              <input type="text" name="customer_name" class="form-control" value="<?= htmlspecialchars($data['customer_name']) ?>" required placeholder="Contoh: Budi Santoso">
+
+  <!-- ====== CARD UTAMA ====== -->
+  <div class="card mb-20">
+    <div class="card-header"><div class="card-title">Informasi Pesanan</div></div>
+    <div class="card-body">
+      <div class="grid" style="grid-template-columns: 1fr 1fr; gap: 28px;">
+
+        <!-- KIRI: INFO PELANGGAN -->
+        <div>
+          <h4 style="font-size:13px;font-weight:700;color:var(--brand-600);margin:0 0 14px 0;padding-bottom:8px;border-bottom:2px solid var(--brand-100);"><i class="fas fa-user"></i> Informasi Pelanggan</h4>
+
+          <div class="form-group">
+            <label class="form-label">Nama Pelanggan <span>*</span></label>
+            <input type="text" name="customer_name" class="form-control" value="<?= htmlspecialchars($data['customer_name']) ?>" required placeholder="Contoh: Budi Santoso">
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">Nomor WhatsApp/HP <span>*</span></label>
+            <input type="text" name="customer_phone" class="form-control" value="<?= htmlspecialchars($data['customer_phone']) ?>" required placeholder="08123456789">
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">Email (Opsional)</label>
+            <input type="email" name="customer_email" class="form-control" value="<?= htmlspecialchars($data['customer_email'] ?? '') ?>" placeholder="pelanggan@email.com">
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">Catatan Pelanggan</label>
+            <textarea name="notes" class="form-control" rows="3" placeholder="Catatan tambahan..."><?= htmlspecialchars($data['notes'] ?? '') ?></textarea>
+          </div>
+
+          <!-- ====== ITEM MATERIAL (VERTIKAL, DI KIRI BAWAH) ====== -->
+          <div style="margin-top:20px;padding-top:16px;border-top:2px solid var(--brand-100);">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+              <h4 style="font-size:13px;font-weight:700;color:var(--brand-600);margin:0;"><i class="fas fa-boxes"></i> Item Material</h4>
+              <button type="button" class="btn btn-sm btn-secondary" id="add-item-btn"><i class="fas fa-plus"></i> Tambah</button>
             </div>
-            <div class="form-group">
-              <label class="form-label">Nomor WhatsApp/HP <span>*</span></label>
-              <input type="text" name="customer_phone" class="form-control" value="<?= htmlspecialchars($data['customer_phone']) ?>" required placeholder="08123456789">
+
+            <div id="items-container"></div>
+
+            <div style="padding:12px 14px;background:var(--bg-muted);border-radius:8px;text-align:right;margin-top:10px;">
+              <span style="font-size:13px;color:var(--text-muted);">Grand Total: </span>
+              <strong style="font-size:18px;color:var(--brand-600);" id="grand-total">Rp 0</strong>
             </div>
           </div>
-          <div class="grid grid-2">
-            <div class="form-group">
-              <label class="form-label">Email (Opsional)</label>
-              <input type="email" name="customer_email" class="form-control" value="<?= htmlspecialchars($data['customer_email'] ?? '') ?>" placeholder="pelanggan@email.com">
-            </div>
-            <div class="grid grid-2">
-              <div class="form-group">
-                <label class="form-label">Tanggal Pengiriman <span>*</span></label>
-                <input type="date" name="delivery_date" class="form-control" value="<?= htmlspecialchars($data['delivery_date']) ?>" required>
-              </div>
-              <div class="form-group">
-                <label class="form-label">Jam Pengiriman </label>
-                <input type="time" name="delivery_time" class="form-control" value="<?= htmlspecialchars($data['delivery_time'] ?? date('H:i')) ?>" required>
-              </div>
-            </div>
-          </div>
+        </div>
+
+        <!-- KANAN: PENGIRIMAN + ARMADA -->
+        <div>
+          <h4 style="font-size:13px;font-weight:700;color:var(--brand-600);margin:0 0 14px 0;padding-bottom:8px;border-bottom:2px solid var(--brand-100);"><i class="fas fa-truck"></i> Pengiriman & Armada</h4>
+
           <div class="form-group">
             <label class="form-label">Alamat Pengiriman / Proyek <span>*</span></label>
-            <textarea name="delivery_address" id="admin_delivery_address" class="form-control" rows="2" required placeholder="Alamat lengkap tujuan pengiriman..."><?= htmlspecialchars($data['delivery_address']) ?></textarea>
+            <textarea name="delivery_address" id="admin_delivery_address" class="form-control" rows="2" required placeholder="Alamat lengkap tujuan..."><?= htmlspecialchars($data['delivery_address']) ?></textarea>
           </div>
-          <div class="form-group">
-            <label class="form-label"><i class="fas fa-map-marker-alt" style="color:#ef4444;"></i> Tandai Titik Pengiriman (Klik Peta)</label>
-            <div id="admin-map" style="height:220px; border-radius:8px; border:1px solid var(--border);"></div>
-          </div>
-          <div class="form-group">
-            <label class="form-label">Catatan Pesanan</label>
-            <textarea name="notes" class="form-control" rows="2" placeholder="Catatan tambahan..."><?= htmlspecialchars($data['notes'] ?? '') ?></textarea>
-          </div>
-        </div>
-      </div>
 
-      <div class="card">
-        <div class="card-header flex-between">
-          <div class="card-title">Item Material</div>
-          <button type="button" class="btn btn-sm btn-secondary" id="add-item-btn"><i class="fas fa-plus"></i> Tambah Item</button>
-        </div>
-        <div class="card-body" style="padding:0;">
-          <div class="table-responsive">
-            <table class="table" id="items-table">
-              <thead>
-                <tr>
-                  <th>Material</th>
-                  <th style="width:120px;">Jumlah</th>
-                  <th style="width:160px;">Harga Satuan</th>
-                  <th style="width:160px;">Subtotal</th>
-                  <th style="width:50px;"></th>
-                </tr>
-              </thead>
-              <tbody id="items-container">
-                <!-- Row item via JS -->
-              </tbody>
-            </table>
+          <div class="form-group">
+            <label class="form-label"><i class="fas fa-map-marker-alt" style="color:#ef4444;"></i> Klik Peta untuk Tandai Lokasi Proyek <span>*</span></label>
+            <div id="admin-map" style="height:200px; border-radius:8px; border:1px solid var(--border);"></div>
+            <small style="color:var(--text-muted);font-size:11.5px;display:block;margin-top:6px;">
+              <i class="fas fa-info-circle"></i> Klik peta untuk menentukan titik. Jarak & durasi PP dihitung otomatis.
+            </small>
           </div>
-          <div style="padding:16px 20px;text-align:right;border-top:1px solid var(--border);">
-            <span style="font-size:14px;color:var(--text-muted);">Grand Total: </span>
-            <strong style="font-size:20px;color:var(--brand-600);" id="grand-total">Rp 0</strong>
-          </div>
-        </div>
-      </div>
-    </div>
 
-    <div>
-      <div class="card mb-20">
-        <div class="card-header"><div class="card-title">Pengaturan Pesanan & Armada</div></div>
-        <div class="card-body">
-          <div class="form-group mb-16">
+          <div class="grid grid-2">
+            <div class="form-group">
+              <label class="form-label">Tanggal Kirim <span>*</span></label>
+              <input type="date" name="delivery_date" id="delivery_date" class="form-control" value="<?= htmlspecialchars($data['delivery_date']) ?>" required>
+            </div>
+            <div class="form-group">
+              <label class="form-label">Jam Berangkat <span>*</span></label>
+              <input type="time" name="delivery_time" id="delivery_time" class="form-control" value="<?= htmlspecialchars($data['delivery_time']) ?>" required>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">Waktu Bongkar/Cor (menit)</label>
+            <input type="number" name="override_unload" id="override_unload" class="form-control" value="<?= (int)$data['override_unload'] ?>" min="1" max="180">
+            <small style="color:var(--text-muted);font-size:11.5px;display:block;margin-top:4px;">
+              <i class="fas fa-info-circle"></i> Default <?= UNLOAD_BUFFER_MIN ?> menit. Naikkan kalau proyek susah akses.
+            </small>
+          </div>
+
+          <!-- Preview perhitungan -->
+          <div id="preview-box" style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:12px 14px;margin-bottom:16px;font-size:13px;">
+            <div style="font-weight:700;color:#0369a1;margin-bottom:8px;"><i class="fas fa-calculator"></i> Preview Perhitungan</div>
+            <div id="preview-content" style="color:var(--text-secondary);font-size:12.5px;">
+              <em>Isi alamat + klik peta + isi tanggal & jam untuk melihat perhitungan.</em>
+            </div>
+          </div>
+
+          <div class="form-group">
             <label class="form-label">Status Pesanan</label>
-            <select name="status" class="form-control">
-              <option value="completed" selected>✅ Selesai (Langsung Potong Stok)</option>
-              <option value="processing">🔄 Diproses</option>
-              <option value="pending">⏳ Menunggu Pembayaran</option>
+            <select name="status" id="order_status" class="form-control">
+              <option value="completed"  <?= $data['status'] === 'completed'  ? 'selected' : '' ?>>✅ Selesai (langsung potong stok)</option>
+              <option value="processing" <?= $data['status'] === 'processing' ? 'selected' : '' ?>>🔄 Diproses</option>
+              <option value="pending"    <?= $data['status'] === 'pending'    ? 'selected' : '' ?>>⏳ Menunggu (belum assign armada)</option>
             </select>
           </div>
 
-          <div style="padding:12px;background:var(--bg-muted);border-radius:8px;margin-bottom:16px;border:1px solid var(--border);">
-            <div style="font-size:12.5px;font-weight:700;margin-bottom:8px;color:var(--brand-600);"><i class="fas fa-truck"></i> Penugasan Armada</div>
-            
+          <div id="armada-section" style="padding:12px;background:var(--bg-muted);border-radius:8px;border:1px solid var(--border);">
+            <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">
+              <i class="fas fa-info-circle"></i> Dropdown hanya menampilkan armada yang <strong>tersedia</strong> pada rentang waktu tersebut.
+            </div>
+
             <div class="form-group mb-10">
               <label class="form-label" style="font-size:12px;">Pilih Driver <span>*</span></label>
-              <select name="driver_name" class="form-control">
+              <select name="driver_name" id="driver_select" class="form-control">
                 <option value="">-- Pilih Supir --</option>
                 <?php foreach ($drivers as $d): ?>
                   <option value="<?= htmlspecialchars($d['name']) ?>" <?= ($data['driver_name'] ?? '') === $d['name'] ? 'selected' : '' ?>><?= htmlspecialchars($d['name']) ?></option>
                 <?php endforeach; ?>
               </select>
+              <small id="driver-hint" style="color:var(--text-muted);font-size:11px;display:none;margin-top:4px;"></small>
             </div>
 
             <div class="form-group mb-0">
-              <label class="form-label" style="font-size:12px;">Pilih Kendaraan (Plat Nomor) <span>*</span></label>
-              <select name="vehicle_number" class="form-control text-mono">
+              <label class="form-label" style="font-size:12px;">Pilih Kendaraan <span>*</span></label>
+              <select name="vehicle_number" id="vehicle_select" class="form-control text-mono">
                 <option value="">-- Pilih Kendaraan --</option>
                 <?php foreach ($vehicles as $v): ?>
                   <option value="<?= htmlspecialchars($v['plate_number']) ?>" <?= ($data['vehicle_number'] ?? '') === $v['plate_number'] ? 'selected' : '' ?>><?= htmlspecialchars($v['plate_number']) ?> (<?= htmlspecialchars($v['vehicle_type']) ?>)</option>
                 <?php endforeach; ?>
               </select>
+              <small id="vehicle-hint" style="color:var(--text-muted);font-size:11px;display:none;margin-top:4px;"></small>
             </div>
           </div>
-
-          <button type="submit" class="btn btn-primary w-100"><i class="fas fa-save"></i> Simpan Pesanan</button>
         </div>
+
       </div>
     </div>
+  </div>
 
+
+
+  <div style="display:flex;gap:10px;">
+    <button type="submit" class="btn btn-primary"><i class="fas fa-save"></i> Simpan Pesanan</button>
+    <a href="<?= APP_URL ?>/admin-ab/modules/orders/index.php" class="btn btn-secondary">Batal</a>
   </div>
 </form>
 
@@ -335,206 +375,265 @@ include __DIR__ . '/../../partials/head.php';
 
 <script>
 const materialsData = <?= json_encode($materials) ?>;
+const allDrivers    = <?= json_encode($drivers) ?>;
+const allVehicles   = <?= json_encode($vehicles) ?>;
 const activeSchedules = <?= json_encode($activeSchedules, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
 
-function formatRupiah(number) {
-    return 'Rp ' + Number(number).toLocaleString('id-ID');
+const PT = <?= json_encode(getPtCoords()) ?>;
+const OPERATIONAL = {
+    avgSpeed:    <?= AVG_SPEED_KMH ?>,
+    roadFactor:  <?= ROAD_FACTOR ?>,
+    unloadBuffer:<?= UNLOAD_BUFFER_MIN ?>,
+    washBuffer:  <?= WASH_BUFFER_MIN ?>
+};
+
+function formatRupiah(n) { return 'Rp ' + Number(n).toLocaleString('id-ID'); }
+
+function extractCoords(address) {
+    if (!address) return null;
+    const m = address.match(/maps\.google\.com\/\?q=(-?\d+\.\d+),(-?\d+\.\d+)/i);
+    return m ? { lat: parseFloat(m[1]), lng: parseFloat(m[2]) } : null;
 }
 
-function createRow() {
-    const tr = document.createElement('tr');
-    let optionsHtml = '<option value="">-- Pilih Material --</option>';
-    materialsData.forEach(m => {
-        optionsHtml += `<option value="${m.id}" data-price="${m.price}" data-stock="${m.current_stock}" data-unit="${m.unit}">${m.name} (Stok: ${m.current_stock} ${m.unit})</option>`;
-    });
+function haversineKm(lat1, lng1, lat2, lng2) {
+    const R = 6371;
+    const dLat = (lat2 - lat1) * Math.PI / 180;
+    const dLng = (lng2 - lng1) * Math.PI / 180;
+    const a = Math.sin(dLat/2)**2 + Math.cos(lat1*Math.PI/180) * Math.cos(lat2*Math.PI/180) * Math.sin(dLng/2)**2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
 
-    tr.innerHTML = `
-        <td>
-            <select name="material_ids[]" class="form-control mat-select" required>
-                ${optionsHtml}
-            </select>
-        </td>
-        <td>
-            <input type="number" name="quantities[]" class="form-control mat-qty" min="1" value="1" required>
-        </td>
-        <td>
-            <input type="number" name="prices[]" class="form-control mat-price" min="0" value="0" required>
-        </td>
-        <td>
-            <span class="mat-subtotal" style="font-weight:700;line-height:36px;">Rp 0</span>
-        </td>
-        <td>
-            <button type="button" class="btn btn-sm btn-danger remove-row"><i class="fas fa-trash"></i></button>
-        </td>
+function addMinutes(dateStr, minutes) {
+    const d = new Date(dateStr.replace(' ', 'T'));
+    d.setMinutes(d.getMinutes() + minutes);
+    return d;
+}
+
+function fmtHM(d) {
+    return String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
+}
+
+function updatePreviewAndArmada() {
+    const address  = document.getElementById('admin_delivery_address').value.trim();
+    const tanggal  = document.getElementById('delivery_date').value;
+    const jam      = document.getElementById('delivery_time').value;
+    const override = document.getElementById('override_unload').value;
+    const preview  = document.getElementById('preview-content');
+
+    const coords = extractCoords(address);
+    if (!coords || !tanggal || !jam) {
+        preview.innerHTML = '<em>Isi alamat + klik peta + isi tanggal & jam untuk melihat perhitungan.</em>';
+        renderDropdowns(allDrivers, allVehicles, new Set(), new Set());
+        return;
+    }
+
+    const distanceKm = haversineKm(PT.lat, PT.lng, coords.lat, coords.lng) * OPERATIONAL.roadFactor;
+    const travelMin  = (distanceKm / OPERATIONAL.avgSpeed) * 60;
+    const unloadMin  = override !== '' ? parseInt(override) : OPERATIONAL.unloadBuffer;
+    const durPP      = Math.round(2 * travelMin + unloadMin + OPERATIONAL.washBuffer);
+
+    const outDT           = new Date(tanggal + 'T' + jam);
+    const etaTibaDT       = addMinutes(tanggal + ' ' + jam, travelMin);
+    const selesaiBongkarDT = addMinutes(tanggal + ' ' + jam, travelMin + unloadMin);
+    const etrDT           = addMinutes(tanggal + ' ' + jam, durPP);
+
+    const h = Math.floor(durPP / 60), m = durPP % 60;
+    preview.innerHTML = `
+        <div style="display:grid;grid-template-columns:1fr auto;gap:4px 16px;align-items:center;">
+            <div><strong>Jarak PT → Proyek:</strong></div><div>${distanceKm.toFixed(1)} km</div>
+            <div><strong>Durasi PP:</strong></div><div>${h > 0 ? h + ' jam ' : ''}${m} menit</div>
+            <div><strong>📤 Berangkat:</strong></div><div><span style="background:#e0e7ff;color:#3730a3;padding:2px 6px;border-radius:4px;font-weight:600;">${jam}</span></div>
+            <div><strong>📍 ETA (tiba proyek):</strong></div><div><span style="background:#dbeafe;color:#1e40af;padding:2px 6px;border-radius:4px;font-weight:600;">${fmtHM(etaTibaDT)}</span></div>
+            <div><strong>🏗️ Selesai bongkar/cor:</strong></div><div><span style="background:#fef3c7;color:#92400e;padding:2px 6px;border-radius:4px;font-weight:600;">${fmtHM(selesaiBongkarDT)}</span></div>
+            <div><strong>🏠 ETR (tiba PT):</strong></div><div><span style="background:#d1fae5;color:#065f46;padding:2px 6px;border-radius:4px;font-weight:600;">${fmtHM(etrDT)}</span></div>
+        </div>
     `;
 
-    document.getElementById('items-container').appendChild(tr);
-
-    const select = tr.querySelector('.mat-select');
-    const qtyInput = tr.querySelector('.mat-qty');
-    const priceInput = tr.querySelector('.mat-price');
-    const removeBtn = tr.querySelector('.remove-row');
-
-    select.addEventListener('change', function() {
-        const selectedOption = this.options[this.selectedIndex];
-        if (selectedOption.value) {
-            priceInput.value = selectedOption.getAttribute('data-price') || 0;
-        } else {
-            priceInput.value = 0;
-        }
-        calculateTotals();
+    const busy = activeSchedules.filter(s => {
+        const sOut = new Date(s.delivery_date + 'T' + s.out_time);
+        const sRet = new Date(s.estimated_return_time.replace(' ', 'T'));
+        return sOut < etrDT && sRet > outDT;
     });
 
+    const busyDrivers  = new Set(busy.map(b => b.driver_name).filter(Boolean));
+    const busyVehicles = new Set(busy.map(b => b.vehicle_number).filter(Boolean));
+
+    renderDropdowns(allDrivers, allVehicles, busyDrivers, busyVehicles);
+}
+
+function renderDropdowns(drivers, vehicles, busyDrivers, busyVehicles) {
+    const driverSel  = document.getElementById('driver_select');
+    const vehicleSel = document.getElementById('vehicle_select');
+    const driverHint = document.getElementById('driver-hint');
+    const vehicleHint= document.getElementById('vehicle-hint');
+
+    const prevDriver  = driverSel.value;
+    const prevVehicle = vehicleSel.value;
+
+    driverSel.innerHTML = '<option value="">-- Pilih Supir --</option>';
+    let availDrivers = 0;
+    drivers.forEach(d => {
+        const isBusy = busyDrivers.has(d.name);
+        if (!isBusy) availDrivers++;
+        const opt = document.createElement('option');
+        opt.value = d.name;
+        opt.textContent = d.name + (isBusy ? ' (Operasi)' : '');
+        opt.disabled = isBusy;
+        if (d.name === prevDriver && !isBusy) opt.selected = true;
+        driverSel.appendChild(opt);
+    });
+
+    if (availDrivers === 0) {
+        driverHint.style.display = 'block';
+        driverHint.textContent = '⚠️ Tidak ada driver tersedia pada rentang waktu ini.';
+        driverHint.style.color = '#dc2626';
+    } else {
+        driverHint.style.display = 'none';
+    }
+
+    vehicleSel.innerHTML = '<option value="">-- Pilih Kendaraan --</option>';
+    let availVehicles = 0;
+    vehicles.forEach(v => {
+        const isBusy = busyVehicles.has(v.plate_number);
+        if (!isBusy) availVehicles++;
+        const opt = document.createElement('option');
+        opt.value = v.plate_number;
+        opt.textContent = v.plate_number + ' (' + v.vehicle_type + ')' + (isBusy ? ' - Sibuk' : '');
+        opt.disabled = isBusy;
+        if (v.plate_number === prevVehicle && !isBusy) opt.selected = true;
+        vehicleSel.appendChild(opt);
+    });
+
+    if (availVehicles === 0) {
+        vehicleHint.style.display = 'block';
+        vehicleHint.textContent = '⚠️ Tidak ada kendaraan tersedia pada rentang waktu ini.';
+        vehicleHint.style.color = '#dc2626';
+    } else {
+        vehicleHint.style.display = 'none';
+    }
+
+    if (prevDriver && busyDrivers.has(prevDriver)) {
+        driverSel.value = '';
+        driverHint.style.display = 'block';
+        driverHint.textContent = 'Driver sebelumnya sedang sibuk — silakan pilih ulang.';
+        driverHint.style.color = '#dc2626';
+    }
+    if (prevVehicle && busyVehicles.has(prevVehicle)) {
+        vehicleSel.value = '';
+        vehicleHint.style.display = 'block';
+        vehicleHint.textContent = 'Kendaraan sebelumnya sedang sibuk — silakan pilih ulang.';
+        vehicleHint.style.color = '#dc2626';
+    }
+}
+function createRow() {
+    const div = document.createElement('div');
+    div.className = 'item-card';
+    div.style.cssText = 'background:#fff;border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:10px;position:relative;';
+
+    let opts = '<option value="">-- Pilih Material --</option>';
+    materialsData.forEach(m => {
+        opts += `<option value="${m.id}" data-price="${m.price}" data-stock="${m.current_stock}" data-unit="${m.unit}">${m.name} (Stok: ${m.current_stock} ${m.unit})</option>`;
+    });
+
+    div.innerHTML = `
+        <button type="button" class="remove-row" style="position:absolute;top:8px;right:8px;background:#fee2e2;color:#dc2626;border:none;border-radius:4px;padding:3px 7px;cursor:pointer;font-size:11px;" title="Hapus item">
+            <i class="fas fa-trash"></i>
+        </button>
+        <div style="margin-bottom:8px;">
+            <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:4px;">Material</label>
+            <select name="material_ids[]" class="form-control mat-select" required style="font-size:13px;">${opts}</select>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+            <div>
+                <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:4px;">Jumlah</label>
+                <input type="number" name="quantities[]" class="form-control mat-qty" min="1" value="1" required style="font-size:13px;">
+            </div>
+            <div>
+                <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:4px;">Harga Satuan</label>
+                <input type="number" name="prices[]" class="form-control mat-price" min="0" value="0" required style="font-size:13px;">
+            </div>
+        </div>
+        <div style="text-align:right;font-size:12px;padding-top:6px;border-top:1px dashed var(--border);">
+            Subtotal: <strong class="mat-subtotal" style="color:var(--brand-600);">Rp 0</strong>
+        </div>
+    `;
+    document.getElementById('items-container').appendChild(div);
+
+    const select   = div.querySelector('.mat-select');
+    const qtyInput = div.querySelector('.mat-qty');
+    const priceIn  = div.querySelector('.mat-price');
+
+    select.addEventListener('change', function () {
+        const opt = this.options[this.selectedIndex];
+        priceIn.value = opt.value ? (opt.getAttribute('data-price') || 0) : 0;
+        calculateTotals();
+    });
     qtyInput.addEventListener('input', calculateTotals);
-    priceInput.addEventListener('input', calculateTotals);
-    removeBtn.addEventListener('click', function() {
-        tr.remove();
-        calculateTotals();
-    });
+    priceIn.addEventListener('input', calculateTotals);
+    div.querySelector('.remove-row').addEventListener('click', () => { div.remove(); calculateTotals(); });
 }
 
 function calculateTotals() {
-    let grandTotal = 0;
-    const rows = document.querySelectorAll('#items-container tr');
-    rows.forEach(row => {
-        const qty = parseFloat(row.querySelector('.mat-qty').value) || 0;
-        const price = parseFloat(row.querySelector('.mat-price').value) || 0;
-        const subtotal = qty * price;
-        row.querySelector('.mat-subtotal').textContent = formatRupiah(subtotal);
-        grandTotal += subtotal;
+    let total = 0;
+    document.querySelectorAll('#items-container .item-card').forEach(card => {
+        const q = parseFloat(card.querySelector('.mat-qty').value) || 0;
+        const p = parseFloat(card.querySelector('.mat-price').value) || 0;
+        const s = q * p;
+        card.querySelector('.mat-subtotal').textContent = formatRupiah(s);
+        total += s;
     });
-    document.getElementById('grand-total').textContent = formatRupiah(grandTotal);
+    document.getElementById('grand-total').textContent = formatRupiah(total);
 }
 
-function analyzeArmadaConflict(driver, vehicle, deliveryDate, newOutTime) {
-    // 1. Fungsi Pembersih Teks (Hapus link Maps panjang)
-    function cleanDest(dest) {
-        if (!dest) return '-';
-        let clean = dest.replace(/📍 Titik Lokasi Maps:.*/ig, '').replace(/https?:\/\/maps\.google\.com[^\s]*/ig, '').trim();
-        return clean || 'Titik Maps';
+document.addEventListener('DOMContentLoaded', function () {
+    const map = L.map('admin-map').setView([<?= PT_LATITUDE ?>, <?= PT_LONGITUDE ?>], 11);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+    let marker;
+
+    const existingCoords = extractCoords(document.getElementById('admin_delivery_address').value);
+    if (existingCoords) {
+        marker = L.marker([existingCoords.lat, existingCoords.lng]).addTo(map);
+        map.setView([existingCoords.lat, existingCoords.lng], 14);
     }
 
-    const sameDay = activeSchedules.filter(s => String(s.delivery_date) === String(deliveryDate));
-
-    const driverRows = driver ? sameDay.filter(s => (s.driver_name || '').toLowerCase() === driver.toLowerCase()) : [];
-    // KUNCI PERBAIKAN: Hitung berdasarkan ID unik (Nomor Pesanan / ID Stock Out), bukan Jam
-    const driverTx = new Set(driverRows.map(s => s.order_id || `so-${s.id}`));
-    const driverCount = driverTx.size;
-
-    const vehicleRows = vehicle ? sameDay.filter(s => (s.vehicle_number || '').toLowerCase() === vehicle.toLowerCase()) : [];
-    const vehicleTx = new Set(vehicleRows.map(s => s.order_id || `so-${s.id}`));
-    const vehicleCount = vehicleTx.size;
-
-    if (driverCount === 0 && vehicleCount === 0) return null;
-
-    const bulanId = ['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'];
-    const dObj = new Date(deliveryDate + 'T00:00:00');
-    const tglFormatted = dObj.getDate() + ' ' + bulanId[dObj.getMonth()] + ' ' + dObj.getFullYear();
-
-    let msg = `⚠️ Konfirmasi Jadwal Armada — ${tglFormatted}`;
-
-    // 2. Tampilkan Data Driver
-    if (driverCount > 0) {
-        msg += `\n\n👤 Driver "${driver}" sudah ${driverCount} jadwal hari ini:`;
-        const seen = new Set();
-        driverRows.sort((a, b) => String(a.out_time).localeCompare(String(b.out_time))).forEach(r => {
-            const key = r.order_id || `so-${r.id}`;
-            if (seen.has(key)) return; // Biar gak dobel kalau 1 order ada banyak material
-            seen.add(key);
-            const jam = r.out_time ? String(r.out_time).substring(0, 5) : '--:--';
-            msg += `\n   • ${jam} → ${cleanDest(r.destination)} (${r.vehicle_number || 'no plat'})`;
-        });
-        msg += `\n   → Jadwal baru ini akan jadi JADWAL KE-${driverCount + 1}`;
-    }
-
-    // 3. Tampilkan Data Kendaraan (Sekaligus perbaiki teks Maps yang panjang)
-    if (vehicleCount > 0) {
-        msg += `\n\n🚛 Kendaraan "${vehicle}" sudah ${vehicleCount} jadwal hari ini:`;
-        const seen = new Set();
-        vehicleRows.sort((a, b) => String(a.out_time).localeCompare(String(b.out_time))).forEach(r => {
-            const key = r.order_id || `so-${r.id}`;
-            if (seen.has(key)) return;
-            seen.add(key);
-            const jam = r.out_time ? String(r.out_time).substring(0, 5) : '--:--';
-            msg += `\n   • ${jam} → ${cleanDest(r.destination)} (driver: ${r.driver_name || '-'})`; // <-- INI DIBERSIHKAN
-        });
-        msg += `\n   → Jadwal baru ini akan jadi JADWAL KE-${vehicleCount + 1} untuk kendaraan ini`;
-    }
-
-    // 4. Hitung Jarak Waktu
-    if (newOutTime && driverRows.length > 0) {
-        const times = driverRows.map(s => String(s.out_time).substring(0, 5)).sort();
-        const lastTime = times[times.length - 1];
-        
-        const [lh, lm] = lastTime.split(':').map(Number);
-        const [nh, nm] = newOutTime.split(':').map(Number);
-        const gapMin = (nh * 60 + nm) - (lh * 60 + lm);
-
-        if (gapMin > 0) {
-            const h = Math.floor(gapMin / 60);
-            const m = gapMin % 60;
-            const gapText = (h > 0 ? h + ' jam ' : '') + m + ' menit';
-            const gapIcon = gapMin < 60 ? '🔴' : (gapMin < 120 ? '🟡' : '🟢');
-            msg += `\n\n${gapIcon} Jarak dari jadwal terakhir driver (Jam ${lastTime}): ${gapText}`;
-            if (gapMin < 60) msg += `\n   (Perhatian: waktu istirahat driver pendek)`;
-        } else if (gapMin < 0) {
-            msg += `\n\n⚠️ Jam berangkat LEBIH AWAL dari jadwal terakhir driver (Jam ${lastTime})!`;
-        }
-    }
-
-    if (driverCount >= 3) {
-        msg += `\n\n⚠️ Driver "${driver}" sudah ${driverCount} jadwal — di atas rata-rata operasional. Pastikan istirahat cukup.`;
-    }
-
-    msg += `\n\n• [OK] Lanjut simpan\n• [Cancel] Ganti armada`;
-    return msg;
-}
-// ============================================================
-// EVENT LISTENER (MAPS & SUBMIT)
-// ============================================================
-document.addEventListener('DOMContentLoaded', function() {
-    
-    // 1. Inisialisasi Peta Leaflet (Hanya SATU KALI)
-    const mapAdmin = L.map('admin-map').setView([-7.24583, 108.98123], 12);
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        maxZoom: 19
-    }).addTo(mapAdmin);
-    let adminMarker;
-
-    mapAdmin.on('click', function(e) {
+    map.on('click', function (e) {
         const lat = e.latlng.lat.toFixed(6);
         const lng = e.latlng.lng.toFixed(6);
-        if (adminMarker) adminMarker.setLatLng(e.latlng);
-        else adminMarker = L.marker(e.latlng).addTo(mapAdmin);
+        if (marker) marker.setLatLng(e.latlng);
+        else marker = L.marker(e.latlng).addTo(map);
 
         const txt = document.getElementById('admin_delivery_address');
         const mapUrl = `https://maps.google.com/?q=${lat},${lng}`;
-        let cleanText = txt.value.replace(/\n\n📍 Titik Lokasi Maps: https:\/\/maps\.google\.com\/\?q=[^\s]+/g, '').trim();
-        txt.value = cleanText + (cleanText ? '\n\n' : '') + '📍 Titik Lokasi Maps: ' + mapUrl;
+        let clean = txt.value.replace(/\n\n📍 Titik Lokasi Maps: https:\/\/maps\.google\.com\/\?q=[^\s]+/g, '').trim();
+        txt.value = clean + (clean ? '\n\n' : '') + '📍 Titik Lokasi Maps: ' + mapUrl;
+
+        updatePreviewAndArmada();
     });
 
-    // 2. Tambah Baris Pertama
     document.getElementById('add-item-btn').addEventListener('click', createRow);
     createRow();
 
-    // 3. Validasi Submit Form
-    document.getElementById('form-order')?.addEventListener('submit', function(e) {
-        const statusEl = document.querySelector('[name="status"]');
-        if (statusEl && !['processing', 'completed'].includes(statusEl.value)) return true;
+    ['admin_delivery_address', 'delivery_date', 'delivery_time', 'override_unload'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener('input', updatePreviewAndArmada);
+        if (el) el.addEventListener('change', updatePreviewAndArmada);
+    });
 
-        const driverEl = document.querySelector('[name="driver_name"]');
-        const vehicleEl = document.querySelector('[name="vehicle_number"]');
-        const dateEl = document.querySelector('[name="delivery_date"]');
-        const timeEl = document.querySelector('[name="delivery_time"]');
+    updatePreviewAndArmada();
 
-        const driver = driverEl ? driverEl.value.trim() : '';
-        const vehicle = vehicleEl ? vehicleEl.value.trim() : '';
-        const deliveryDate = dateEl ? dateEl.value : '';
-        const newTime = timeEl ? timeEl.value : '';
-
-        if ((driver || vehicle) && deliveryDate) {
-            const warning = analyzeArmadaConflict(driver, vehicle, deliveryDate, newTime);
-            if (warning && !confirm(warning)) { e.preventDefault(); return false; }
+    document.getElementById('form-order').addEventListener('submit', function (e) {
+        const status = document.getElementById('order_status').value;
+        if (['completed', 'processing'].includes(status)) {
+            if (!document.getElementById('driver_select').value) {
+                e.preventDefault();
+                alert('Pilih driver terlebih dahulu (status ' + status + ' memerlukan armada).');
+                return false;
+            }
+            if (!document.getElementById('vehicle_select').value) {
+                e.preventDefault();
+                alert('Pilih kendaraan terlebih dahulu.');
+                return false;
+            }
         }
     });
 });
