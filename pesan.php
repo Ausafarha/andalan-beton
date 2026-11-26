@@ -12,7 +12,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'add_cart' && $_SERVER['REQUES
         echo json_encode(['success' => false, 'message' => 'Data tidak valid']);
         exit;
     }
-    $material = Database::fetchOne("SELECT id FROM materials WHERE id = ? AND is_active = true", [$materialId]);
+    $material = Database::fetchOne("SELECT id_produk FROM produk_jadi WHERE id_produk = ?", [$materialId]);
     if (!$material) {
         echo json_encode(['success' => false, 'message' => 'Material tidak ditemukan']);
         exit;
@@ -61,7 +61,7 @@ $errors       = [];
 $success      = false;
 $successOrder = null;
 $orderId      = null;
-$materials    = Database::fetchAll("SELECT id, name, unit, price FROM materials WHERE is_active=true ORDER BY name");
+$materials    = Database::fetchAll("SELECT id_produk AS id, nama_produk AS name, satuan AS unit, harga AS price FROM produk_jadi ORDER BY nama_produk");
 
 $preMatId = getInt('material');
 
@@ -141,21 +141,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_GET['action'])) {
             Database::beginTransaction();
             try {
                 $orderNumber = generateOrderNumber();
-                $orderId = Database::insert('orders', [
-                    'order_number'     => $orderNumber,
-                    'customer_name'    => $customerName,
-                    'customer_phone'   => $customerPhone,
-                    'customer_email'   => $customerEmail ?: null,
-                    'delivery_address' => $deliveryAddress,
-                    'delivery_date'    => $deliveryDate,
-                    'delivery_time'    => $deliveryTime,
-                    'notes'            => $notes ?: null,
-                    'status'           => 'pending',
-                    'total_amount'     => $totalAmount,
+                
+                // 1. Simpan ke tabel pesanan (Header)
+                Database::insert('pesanan', [
+                    'no_invoice'    => $orderNumber,
+                    'id_pelanggan'  => null, // Null karena publik belum login
+                    'tanggal'       => date('Y-m-d'),
+                    'total_harga'   => $totalAmount,
+                    'status'        => 'pending'
                 ]);
+
+                // 2. Simpan detail pesanan (Detail)
                 foreach ($items as $item) {
-                    $item['order_id'] = $orderId;
-                    Database::insert('order_items', $item);
+                    Database::insert('pesanan_dtl', [
+                        'no_invoice'   => $orderNumber,
+                        'id_produk'    => $item['material_id'],
+                        'qty'          => $item['quantity'],
+                        'harga_satuan' => $item['price_per_unit'],
+                        'subtotal'     => $item['subtotal']
+                    ]);
                 }
                 Database::commit();
                 $success     = true;
@@ -265,13 +269,13 @@ html[data-theme="dark"] .section-pesan-list::before {
 
         $itemDetails = '';
         foreach ($items ?? [] as $idx => $item) {
-            $mat = Database::fetchOne("SELECT name, unit FROM materials WHERE id = ?", [$item['material_id']]);
+            $mat = Database::fetchOne("SELECT nama_produk AS name, satuan AS unit FROM produk_jadi WHERE id_produk = ?", [$item['material_id']]);
             $matName = $mat['name'] ?? 'Material';
             $matUnit = $mat['unit'] ?? 'unit';
             $itemDetails .= ($idx + 1) . ". " . $matName . " x " . $item['quantity'] . " " . $matUnit . " = Rp " . number_format($item['subtotal'], 0, ',', '.') . "%0A";
         }
 
-        $orderLink = APP_URL . '/admin-ab/modules/orders/view.php?id=' . $orderId;
+        $orderLink = APP_URL . '/admin-ab/modules/pesanan/view.php?id=' . $orderNumber;
 
         $waMessage = "PESANAN BARU%0A";
         $waMessage .= "══════════════════%0A%0A";
@@ -580,11 +584,10 @@ function updateStepperStatus() {
 }
 
 document.addEventListener('DOMContentLoaded', function() {
+    // 1. Inisialisasi Map DULU
     initDeliveryMap();
-    updateStepperStatus();
-    document.getElementById('order-form')?.addEventListener('input', updateStepperStatus);
-    document.getElementById('order-form')?.addEventListener('change', updateStepperStatus);
-
+    
+    // 2. Load item keranjang (jika ada)
     <?php 
     if (!empty($_SESSION['cart']) && is_array($_SESSION['cart'])): 
         foreach ($_SESSION['cart'] as $id => $qty): 
@@ -600,15 +603,18 @@ document.addEventListener('DOMContentLoaded', function() {
         endif; 
     endif; 
     ?>
+
+    // 3. Update status stepper
+    updateStepperStatus();
+    document.getElementById('order-form')?.addEventListener('input', updateStepperStatus);
+    document.getElementById('order-form')?.addEventListener('change', updateStepperStatus);
 });
+
+// Scroll ke card sukses jika pesanan berhasil
 document.addEventListener('DOMContentLoaded', function() {
-    // Otomatis arahkan pandangan ke kotak sukses saat pesanan berhasil dikirim
     const successCard = document.getElementById('success-card');
     if (successCard) {
-        successCard.scrollIntoView({ 
-            behavior: 'smooth', 
-            block: 'center' 
-        });
+        successCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
 });
 </script>

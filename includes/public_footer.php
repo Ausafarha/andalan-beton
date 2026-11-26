@@ -26,9 +26,14 @@ $cp = getCompanyProfile();
         <div class="footer-title">Produk</div>
         <ul class="footer-links">
           <?php
-          // Hanya tampilkan kategori Beton dan Precast
-          $cats = Database::fetchAll("SELECT name, slug FROM material_categories WHERE slug IN ('beton', 'precast') ORDER BY name");
-          foreach($cats as $c): ?>
+          // Ambil kategori langsung dari produk jadi
+$footerCats = Database::fetchAll("
+    SELECT DISTINCT kategori AS name, LOWER(REPLACE(kategori, ' ', '-')) AS slug 
+    FROM produk_jadi 
+    WHERE kategori IS NOT NULL 
+    ORDER BY kategori ASC
+");
+          foreach($footerCats as $c): ?>
           <li><a href="<?=APP_URL?>/produk.php?kategori=<?=$c['slug']?>"><?=htmlspecialchars($c['name'])?></a></li>
           <?php endforeach; ?>
           <!-- Opsional tambahkan link "Semua Produk" -->

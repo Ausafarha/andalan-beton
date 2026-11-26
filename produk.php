@@ -10,27 +10,27 @@ $search   = get('search');
 $catSlug  = get('kategori');
 $page     = max(1, getInt('page', 1));
 
-$categories = Database::fetchAll("SELECT * FROM material_categories WHERE slug IN ('beton', 'precast') ORDER BY name");
+// Ambil Kategori langsung dari tabel produk_jadi (Readymix / Precast)
+$categories = Database::fetchAll("SELECT DISTINCT kategori AS name, LOWER(REPLACE(kategori, ' ', '-')) AS slug FROM produk_jadi WHERE kategori IS NOT NULL ORDER BY kategori ASC");
 
 $params = [];
-$where  = ["m.is_active = true"];
+$where  = ["1=1"]; // Semua produk dianggap aktif
 
 if ($search) {
-    $where[]  = "(m.name ILIKE ? OR m.description ILIKE ?)";
+    $where[]  = "(nama_produk ILIKE ? OR deskripsi ILIKE ?)";
     $params[] = "%$search%";
     $params[] = "%$search%";
 }
 
 if ($catSlug) {
-    $where[]  = "mc.slug = ?";
+    $where[]  = "LOWER(REPLACE(kategori, ' ', '-')) = ?";
     $params[] = $catSlug;
 }
 
 $whereStr = implode(' AND ', $where);
 
 $totalCount = (int)Database::fetchColumn("
-    SELECT COUNT(*) FROM materials m
-    LEFT JOIN material_categories mc ON m.category_id = mc.id
+    SELECT COUNT(*) FROM produk_jadi
     WHERE $whereStr
 ", $params);
 
@@ -39,11 +39,19 @@ $pages   = (int)ceil($totalCount / $perPage);
 $offset  = ($page - 1) * $perPage;
 
 $materials = Database::fetchAll("
-    SELECT m.*, mc.name AS category_name, mc.slug AS category_slug
-    FROM materials m
-    LEFT JOIN material_categories mc ON m.category_id = mc.id
+    SELECT 
+        id_produk AS id, 
+        kode_produk AS code,
+        nama_produk AS name, 
+        deskripsi AS description,
+        satuan AS unit, 
+        harga AS price, 
+        gambar AS image,
+        kategori AS category_name,
+        LOWER(REPLACE(kategori, ' ', '-')) AS category_slug
+    FROM produk_jadi
     WHERE $whereStr
-    ORDER BY m.is_featured DESC, m.name ASC
+    ORDER BY nama_produk ASC
     LIMIT $perPage OFFSET $offset
 ", $params);
 
@@ -117,10 +125,10 @@ $cartTotal = getCartTotalItems();
 
   <!-- KATEGORI TABS -->
   <?php
-  $allCount = (int)Database::fetchColumn("SELECT COUNT(*) FROM materials WHERE is_active = true");
+  $allCount = (int)Database::fetchColumn("SELECT COUNT(*) FROM produk_jadi");
   $catIcons = [
-    'beton'   => 'fa-truck-moving',
-    'precast' => 'fa-cubes',
+    'readymix' => 'fa-truck-moving',
+    'precast'  => 'fa-cubes',
   ];
   ?>
   <div class="produk-kategori-wrap" style="background: transparent;">
@@ -140,7 +148,7 @@ $cartTotal = getCartTotalItems();
 
         <?php foreach ($categories as $cat):
           $catCount = Database::fetchColumn(
-            "SELECT COUNT(*) FROM materials m JOIN material_categories mc ON m.category_id = mc.id WHERE mc.slug = ? AND m.is_active = true",
+            "SELECT COUNT(*) FROM produk_jadi WHERE LOWER(REPLACE(kategori, ' ', '-')) = ?",
             [$cat['slug']]
           );
           $isActive = $catSlug === $cat['slug'];

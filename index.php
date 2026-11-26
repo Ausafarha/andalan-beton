@@ -7,37 +7,27 @@ $currentSlug = '';
 $pageTitle   = '';
 
 $cp           = getCompanyProfile();
+// Ambil 6 produk unggulan (stok > 0)
 $featuredMats = Database::fetchAll("
     SELECT 
-        m.id,
-        m.code,
-        m.name,
-        m.description,
-        m.unit,
-        m.price,
-        m.image,
-        m.is_active,
-        m.is_featured,
-        COALESCE(COALESCE(si.total_in, 0) - COALESCE(so.total_out, 0), 0) AS current_stock,
-        mc.name AS category_name,
-        mc.id AS category_id
-    FROM materials m
-    LEFT JOIN material_categories mc ON m.category_id = mc.id
-    LEFT JOIN (
-        SELECT material_id, SUM(quantity) AS total_in
-        FROM stock_in
-        GROUP BY material_id
-    ) si ON m.id = si.material_id
-    LEFT JOIN (
-        SELECT material_id, SUM(quantity) AS total_out
-        FROM stock_out
-        GROUP BY material_id
-    ) so ON m.id = so.material_id
-    WHERE m.is_active = true AND m.is_featured = true
-    ORDER BY m.name LIMIT 6
+        id_produk AS id,
+        kode_produk AS code,
+        nama_produk AS name,
+        deskripsi AS description,
+        satuan AS unit,
+        harga AS price,
+        gambar AS image,
+        kategori AS category_name,
+        stok AS current_stock
+    FROM produk_jadi
+    WHERE stok > 0
+    ORDER BY nama_produk ASC LIMIT 6
 ");
-$categories   = Database::fetchAll("SELECT * FROM material_categories ORDER BY name");
-$totalMat     = Database::fetchColumn("SELECT COUNT(*) FROM materials WHERE is_active=true");
+
+// Ambil kategori (Readymix / Precast)
+$categories = Database::fetchAll("SELECT DISTINCT kategori AS name FROM produk_jadi WHERE kategori IS NOT NULL ORDER BY kategori ASC");
+
+$totalMat   = Database::fetchColumn("SELECT COUNT(*) FROM produk_jadi");
 $totalProyek  = $cp['total_projects'] ?? 50;
 $experience   = date('Y') - ($cp['established_year'] ?? 2010);
 
@@ -157,6 +147,7 @@ include __DIR__ . '/includes/hero.php';
               <input type="number" value="1" min="1" class="br-qty-input">
               <button type="button" class="br-qty-btn" onclick="let i=this.previousElementSibling; i.value=(parseInt(i.value)||1)+1;">+</button>
             </div>
+            <!-- Tautan diarahkan ke ID produk baru -->
             <a href="<?= APP_URL ?>/pesan.php?material=<?= $mat['id'] ?>" class="br-order-btn">
               <i class="fas fa-shopping-cart"></i> Pesan
             </a>
